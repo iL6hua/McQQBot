@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 从 Releases 或 `dist/` 取得 `McQQBot-v0.2.5.mcdr`；
+1. 直接下载 [dist/McQQBot-v0.2.5.mcdr](dist/McQQBot-v0.2.5.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
