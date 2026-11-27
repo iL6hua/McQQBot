@@ -1,0 +1,58 @@
+{
+  "qq": {
+    "appid": "",
+    "secret": "",
+    "group_openids": [],
+    "api_base": "https://api.bot.qq.com",
+    "proxy": "",
+    "reply_mode": "auto",
+    "passive_window_seconds": 3540,
+    "passive_max_replies": 5,
+    "active_daily_limit": 100,
+    "min_interval_seconds": 1.0,
+    "max_queue_size": 200,
+    "request_timeout": 15.0,
+    "reconnect_max_seconds": 60,
+    "intents": 33554432
+  },
+  "bridge": {
+    "mc_to_qq": true,
+    "qq_to_mc": true,
+    "accept_bot_messages": false,
+    "mc_chat_template": "[{server}] <{player}> {message}",
+    "qq_prefix": "[QQ]",
+    "server_name": "Minecraft",
+    "max_qq_length": 1200,
+    "max_mc_length": 256,
+    "ignore_prefixes": [],
+    "block_patterns": [],
+    "merge_window_seconds": 0.0,
+    "allow_urls": false,
+    "member_aliases": {}
+  },
+  "commands": {
+    "prefix": "#",
+    "admins": [],
+    "allow_group_admins": false,
+    "allow_mc_command": false,
+    "allow_mcdr_command": false,
+    "reply_unknown": true,
+    "help_text": ""
+  },
+  "notify": {
+    "server_startup": false,
+    "server_stop": false,
+    "player_join": false,
+    "player_left": false,
+    "advancements": false,
+    "named_entity_deaths": false,
+    "player_deaths": false,
+    "entity_names": {}
+  },
+  "geo": {
+    "enabled": false,
+    "api_url": "http://ip-api.com/json/{ip}?lang=zh-CN&fields=status,message,country,regionName,city",
+    "timeout": 3.0,
+    "cache_seconds": 86400
+  }
+}

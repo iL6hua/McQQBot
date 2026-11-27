@@ -1,0 +1,23 @@
+{
+  "id": "mcqqbot",
+  "version": "0.2.5",
+  "name": "McQQBot",
+  "description": {
+    "zh_cn": "Minecraft 与 QQ 群消息互通，使用 QQ 官方机器人（群聊）接口",
+    "en_us": "Bridge Minecraft chat with QQ groups via the official QQ bot API"
+  },
+  "authors": [
+    "McQQBot contributors"
+  ],
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "mcdreforged": ">=2.14.0"
+  },
+  "entrypoint": "mcqqbot.entry",
+  "resources": [
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "archive_name": "McQQBot-v{version}"
+}

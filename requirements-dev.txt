@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=7
+mcdreforged>=2.14
+ruff>=0.5

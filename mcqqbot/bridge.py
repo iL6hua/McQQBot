@@ -1,0 +1,817 @@
+"""MC 与 QQ 群之间的桥接核心。
+
+线程模型：
+
+* MCDR 回调线程（任务执行器）调用 :meth:`Bridge.on_mc_chat`，只做格式化和入队；
+* QQ 网关线程调用 :meth:`Bridge.on_qq_event`，只做校验、去重和投递到游戏；
+* 独立的发送线程按群做限速、被动优先/主动兜底、失败重试。
+
+这样任何一端卡住都不会阻塞服务器的 tick 或 QQ 网关的读取。
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import re
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
+
+from .config import AppConfig
+from .minecraft import normalize_message, qq_chat_component, tellraw
+from .qq.errors import QQApiError
+from .qq.models import GroupMessage
+from .state import StateStore
+from .templates import TemplateError, render
+from .text import normalize, render_mentions, shorten_openid
+
+__all__ = ['Bridge', 'Outgoing', 'PassiveWindow', 'GroupSender']
+
+_DEDUPE_TTL_SECONDS = 600.0
+_DEDUPE_MAX_SIZE = 2048
+_MERGE_BATCH_LIMIT = 50
+_COMMAND_MAX_LENGTH = 256
+_MAX_BATCH_COMMANDS = 20
+_COMMAND_BATCH_SEPARATOR = re.compile(r'\s+/\s+')
+
+
+class GroupSender(Protocol):
+    """发送端接口，便于用假客户端做单元测试。"""
+
+    def send_group_message(
+        self,
+        group_openid: str,
+        content: str,
+        *,
+        msg_id: Optional[str] = None,
+        msg_seq: Optional[int] = None,
+    ) -> Dict[str, Any]: ...
+
+
+@dataclass
+class Outgoing:
+    group_openid: str
+    content: str
+    created_at: float
+    source: str = 'chat'  # chat / command / notify
+
+
+@dataclass
+class PassiveWindow:
+    """一次 @ 消息打开的被动回复窗口。"""
+
+    msg_id: str
+    expires_at: float
+    sent: int = 0
+
+
+class Bridge:
+    def __init__(
+        self,
+        config: AppConfig,
+        sender: GroupSender,
+        *,
+        mc_sink: Callable[[str], None],
+        command_sink: Optional[Callable[[str], None]] = None,
+        mcdr_command_sink: Optional[Callable[[str, Callable[[str], None]], None]] = None,
+        logger: Optional[logging.Logger] = None,
+        state: Optional[StateStore] = None,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        status_provider: Optional[Callable[[], str]] = None,
+    ):
+        self.config = config
+        self._sender = sender
+        self._mc_sink = mc_sink
+        self._command_sink = command_sink
+        self._mcdr_command_sink = mcdr_command_sink
+        self._status_provider = status_provider
+        self.logger = logger or logging.getLogger('mcqqbot.bridge')
+        self._state = state or StateStore(logger=self.logger)
+        self._clock = clock
+        self._sleep = sleep
+
+        self._queue: 'queue.Queue[Optional[Outgoing]]' = queue.Queue(maxsize=config.qq.max_queue_size)
+        self._stop = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._started_at = 0.0
+
+        self._lock = threading.RLock()
+        self._windows: Dict[str, PassiveWindow] = {}
+        self._last_sent: Dict[str, float] = {}
+        self._seen: 'OrderedDict[str, float]' = OrderedDict()
+        self._warn_times: Dict[str, float] = {}
+        self._members: Dict[str, str] = {}
+        self._member_limit = 200
+        self._block_patterns = [re.compile(pattern) for pattern in config.bridge.block_patterns]
+        self._url_pattern = re.compile(r'(?:https?://|www\.)[^\s\u3000]+', re.IGNORECASE)
+        self._template_error_logged = False
+
+        self.sent = 0
+        self.failed = 0
+        self.dropped = 0
+
+    # -------------------------------------------------------------- 生命周期
+
+    def start(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop.clear()
+        self._started_at = self._clock()
+        self._worker = threading.Thread(target=self._worker_loop, name='McQQBot-Sender', daemon=True)
+        self._worker.start()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stop.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        worker = self._worker
+        if worker is not None:
+            worker.join(timeout)
+        self._worker = None
+
+    @property
+    def running(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    # ------------------------------------------------------------ 游戏 → QQ
+
+    def on_mc_chat(self, player: str, message: str) -> None:
+        """玩家聊天入队；格式化与过滤都在这里完成。"""
+        bridge = self.config.bridge
+        if not bridge.mc_to_qq:
+            return
+        groups = [group for group in self.config.qq.group_openids if group]
+        if not groups:
+            return
+
+        text = normalize_message(message, bridge.max_mc_length)
+        if not text:
+            return
+        if any(text.startswith(prefix) for prefix in bridge.ignore_prefixes if prefix):
+            return
+        if any(pattern.search(text) for pattern in self._block_patterns):
+            self.logger.debug('过滤玩家 %s 的聊天：命中 block_patterns', player)
+            return
+
+        now = self._clock()
+        time_text = datetime.fromtimestamp(now).strftime('%H:%M:%S')
+        for group in groups:
+            fields = {
+                'server': bridge.server_name,
+                'player': player,
+                'message': text,
+                'time': time_text,
+                'group': shorten_openid(group),
+            }
+            try:
+                content = render(bridge.mc_chat_template, fields)
+            except TemplateError as exc:
+                if not self._template_error_logged:
+                    self._template_error_logged = True
+                    self.logger.error('mc_chat_template 渲染失败，已改用默认格式：%s', exc)
+                content = f'[{bridge.server_name}] <{player}> {text}'
+            content = normalize(content, self.config.bridge.max_qq_length)
+            if not content:
+                continue
+            if not bridge.allow_urls:
+                content = self._strip_urls(content)
+            self._enqueue(Outgoing(group, content, now, source='chat'))
+
+    def notify(self, text: str) -> None:
+        """向所有配置群推送一条系统消息（消耗主动消息配额）。"""
+        content = normalize(text, self.config.bridge.max_qq_length)
+        if not content:
+            return
+        for group in self.config.qq.group_openids:
+            if group:
+                self._enqueue(Outgoing(group, content, self._clock(), source='notify'))
+
+    def notify_server_started(self) -> None:
+        if self.config.notify.server_startup:
+            self.notify(f'[{self.config.bridge.server_name}] 服务器已启动')
+
+    def notify_server_stopped(self) -> None:
+        if self.config.notify.server_stop:
+            self.notify(f'[{self.config.bridge.server_name}] 服务器已停止')
+
+    def notify_player_joined(self, player: str, region: str = '') -> None:
+        if self.config.notify.player_join:
+            suffix = f'，来自：{region}' if region else ''
+            self.notify(f'[{self.config.bridge.server_name}] {player} 加入了游戏{suffix}')
+
+    def notify_player_left(self, player: str) -> None:
+        if self.config.notify.player_left:
+            self.notify(f'[{self.config.bridge.server_name}] {player} 离开了游戏')
+
+    def notify_advancement(self, player: str, kind: str, title: str) -> None:
+        if self.config.notify.advancements:
+            self.notify(f'[{self.config.bridge.server_name}] {player} {kind}：{title}')
+
+    def notify_named_entity_death(self, name: str, entity: str, action: str) -> None:
+        if self.config.notify.named_entity_deaths:
+            label = f'{entity}「{name}」' if name else entity
+            self.notify(f'[{self.config.bridge.server_name}] {label} {action}')
+
+    def notify_player_death(self, message: str) -> None:
+        if self.config.notify.player_deaths:
+            self.notify(f'[{self.config.bridge.server_name}] {message}')
+
+    # ------------------------------------------------------------ QQ → 游戏
+
+    def on_qq_event(self, event_type: str, data: Dict[str, Any]) -> None:
+        """网关事件入口，兼容 @ 消息与「接收全量消息」两种模式。"""
+        if event_type == 'GROUP_ADD_ROBOT':
+            group = str((data or {}).get('group_openid') or '')
+            self.logger.info('机器人被添加到群 %s；如需互通请把该 openid 加入 qq.group_openids', group or '（未知）')
+            return
+        if event_type == 'GROUP_DEL_ROBOT':
+            self.logger.info('机器人被移出群 %s', (data or {}).get('group_openid'))
+            return
+        if event_type not in ('GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'):
+            self.logger.debug('忽略 QQ 事件 %s', event_type)
+            return
+
+        message = GroupMessage.from_event(data or {})
+        if message is None:
+            self.logger.debug('无法解析群消息事件：%r', data)
+            return
+        if message.is_bot and not self.config.bridge.accept_bot_messages:
+            self.logger.debug('忽略机器人消息 %s（bridge.accept_bot_messages=false）', message.id)
+            return
+        if self._is_duplicate(message.id):
+            self.logger.debug('忽略重复推送的消息 %s', message.id)
+            return
+        if message.group_openid not in self.config.qq.group_openids:
+            self._warn_once(
+                'unknown-group:' + message.group_openid,
+                f'收到未配置群的 QQ 消息（group_openid={message.group_openid}），已忽略；'
+                '如确认要互通，请把它加入 qq.group_openids',
+                interval=600.0,
+            )
+            return
+
+        self._open_window(message)
+        self._remember_members(message)
+        text = self._message_text(message)
+        if not text:
+            return
+        if self._looks_like_command(text):
+            if message.is_bot:
+                self.logger.debug('忽略机器人发来的命令 %s', message.id)
+                return
+            self._handle_command(message, text)
+            return
+        if not self.config.bridge.qq_to_mc:
+            return
+        self._relay_to_mc(message, text)
+
+    def _open_window(self, message: GroupMessage) -> None:
+        qq = self.config.qq
+        with self._lock:
+            self._windows[message.group_openid] = PassiveWindow(
+                msg_id=message.id,
+                expires_at=self._clock() + qq.passive_window_seconds,
+                sent=0,
+            )
+
+    def _remember_members(self, message: GroupMessage) -> None:
+        """记录发送者与被 @ 成员，方便后续配置 admins / member_aliases。"""
+        if message.is_bot:
+            return
+        names = message.mention_names(self.config.bridge.member_aliases)
+        entries = [(message.member_openid, self._member_name(message))]
+        for mention in message.mentions:
+            if mention.is_all or not mention.openid:
+                continue
+            entries.append((mention.openid, names.get(mention.openid) or mention.name))
+
+        with self._lock:
+            for openid, name in entries:
+                if not openid:
+                    continue
+                label = normalize(str(name or ''), max_length=32) or shorten_openid(openid)
+                if openid not in self._members:
+                    self._members[openid] = label
+                elif self._members[openid] != label:
+                    self._members[openid] = label
+            while len(self._members) > self._member_limit:
+                self._members.pop(next(iter(self._members)))
+
+    def member_list(self) -> List[Dict[str, str]]:
+        """返回最近见到的 QQ 成员（按首次出现顺序）。"""
+        with self._lock:
+            return [{'openid': openid, 'name': name} for openid, name in self._members.items()]
+
+    def _relay_to_mc(self, message: GroupMessage, text: str) -> None:
+        bridge = self.config.bridge
+        member = self._member_name(message)
+        hover = [
+            f'来自 QQ 群（openid：{shorten_openid(message.group_openid, 8)}）',
+            f'发送者 openid：{message.member_openid or "未知"}',
+            f'时间：{message.timestamp.strftime("%Y-%m-%d %H:%M:%S")}',
+        ]
+        component = qq_chat_component(bridge.qq_prefix, member, text, hover=hover)
+        self._safe_call(self._mc_sink, tellraw(component), action='转发 QQ 消息到游戏')
+
+    def _message_text(self, message: GroupMessage) -> str:
+        bridge = self.config.bridge
+        raw = render_mentions(message.content or '', message.mention_names(bridge.member_aliases))
+        text = normalize(raw, max_length=bridge.max_mc_length, allow_newlines=False)
+        labels = ' '.join(attachment.label for attachment in message.attachments)
+        if labels:
+            text = f'{text} {labels}'.strip() if text else labels
+            text = normalize(text, max_length=bridge.max_mc_length)
+        return text
+
+    def _member_name(self, message: GroupMessage) -> str:
+        alias = self.config.bridge.member_aliases.get(message.member_openid)
+        if alias and str(alias).strip():
+            name = str(alias).strip()
+        else:
+            name = message.display_name
+        # 昵称来自 QQ，可能带 § 格式符或换行；进入 tellraw 前统一清洗
+        name = normalize(name, max_length=32, allow_newlines=False)
+        return name or shorten_openid(message.member_openid)
+
+    def _looks_like_command(self, text: str) -> bool:
+        prefix = self.config.commands.prefix
+        return bool(prefix) and text.startswith(prefix) and len(text) > len(prefix)
+
+    def _is_admin(self, message: GroupMessage) -> bool:
+        commands = self.config.commands
+        if message.member_openid in commands.admins:
+            return True
+        return commands.allow_group_admins and message.is_from_admin
+
+    def _handle_command(self, message: GroupMessage, text: str) -> None:
+        commands = self.config.commands
+        body = text[len(commands.prefix):].strip()
+        if not body:
+            self._reply(message, self._help_text())
+            return
+        name, _, argument = body.partition(' ')
+        name = name.strip().lower()
+        argument = argument.strip()
+
+        if name in ('help', '?', '帮助'):
+            self._reply(message, self._help_text())
+        elif name in ('status', '状态'):
+            self._reply(message, self._status_text())
+        elif name in ('whoami', 'id', '我的openid', '我的id'):
+            self._reply(
+                message,
+                f'你的 openid：{message.member_openid or "未知"}\n昵称：{self._member_name(message)}',
+            )
+        elif name in ('cmd', 'command', '命令'):
+            self._handle_mc_command(message, argument)
+        elif name in ('mcdr', 'mcdr命令'):
+            self._handle_mcdr_command(message, argument)
+        elif commands.reply_unknown:
+            self._reply(message, f'未知命令：{name}。发送 {commands.prefix}help 查看帮助')
+
+    def _handle_mc_command(self, message: GroupMessage, argument: str) -> None:
+        commands = self.config.commands
+        if not commands.allow_mc_command:
+            self._reply(message, '管理员未开启从 QQ 执行服务器命令（commands.allow_mc_command=false）')
+            return
+        if not self._is_admin(message):
+            self._reply(message, '你没有执行服务器命令的权限')
+            return
+        if self._command_sink is None:
+            self._reply(message, '当前插件未接入命令执行接口')
+            return
+
+        batch = self._split_mc_commands(argument)
+        if not batch:
+            self._reply(message, f'用法：{commands.prefix}cmd <服务器命令> [ / <命令2> ... ]')
+            return
+        if len(batch) > _MAX_BATCH_COMMANDS:
+            self._reply(message, f'一次最多执行 {_MAX_BATCH_COMMANDS} 条命令')
+            return
+        for index, command in enumerate(batch, 1):
+            if len(command) > _COMMAND_MAX_LENGTH or '\n' in command or '\r' in command:
+                self._reply(message, f'第 {index} 条命令过长或包含非法字符，已拒绝')
+                return
+
+        for command in batch:
+            self.logger.warning(
+                '管理员 %s（%s）通过 QQ 执行服务器命令：%s',
+                self._member_name(message),
+                message.member_openid,
+                command,
+            )
+            self._safe_call(self._command_sink, command, action='执行服务器命令')
+
+        if len(batch) == 1:
+            self._reply(message, f'已发送到服务器控制台：/{batch[0]}')
+        else:
+            self._reply(message, f'已发送 {len(batch)} 条命令到服务器控制台')
+
+    @staticmethod
+    def _split_mc_commands(argument: str) -> List[str]:
+        """按 `` / `` 拆分批量命令，并去掉每条命令的前导 `/`。
+
+        只把「两侧有空格的斜杠」当分隔符，``https://...``、``a/b`` 这类内容
+        不会被误切。
+        """
+        parts = _COMMAND_BATCH_SEPARATOR.split(argument.strip())
+        commands = [part.strip().lstrip('/').strip() for part in parts]
+        return [command for command in commands if command]
+
+    def _handle_mcdr_command(self, message: GroupMessage, argument: str) -> None:
+        """通过 MCDR 命令系统执行 ``!!`` 命令，并把回复转发回 QQ。"""
+        commands = self.config.commands
+        if not commands.allow_mcdr_command:
+            self._reply(message, '管理员未开启从 QQ 执行 MCDR 命令（commands.allow_mcdr_command=false）')
+            return
+        if not self._is_admin(message):
+            self._reply(message, '你没有执行 MCDR 命令的权限')
+            return
+        if self._mcdr_command_sink is None:
+            self._reply(message, '当前插件未接入 MCDR 命令接口')
+            return
+
+        command = argument.strip()
+        if not command:
+            self._reply(message, f'用法：{commands.prefix}mcdr <MCDR命令>')
+            return
+        if not command.startswith('!!'):
+            command = '!!' + command
+        if len(command) > _COMMAND_MAX_LENGTH or '\n' in command or '\r' in command:
+            self._reply(message, '命令过长或包含非法字符，已拒绝')
+            return
+
+        self.logger.warning(
+            '管理员 %s（%s）通过 QQ 执行 MCDR 命令：%s',
+            self._member_name(message),
+            message.member_openid,
+            command,
+        )
+
+        def deliver(text: str) -> None:
+            content = (text or '').strip()
+            self._reply(message, content or f'已执行：{command}')
+
+        try:
+            self._mcdr_command_sink(command, deliver)
+        except Exception as exc:
+            self.logger.exception('提交 MCDR 命令失败')
+            self._reply(message, f'执行 MCDR 命令失败：{exc}')
+
+    def _reply(self, message: GroupMessage, text: str) -> None:
+        content = normalize(text, self.config.bridge.max_qq_length)
+        if content:
+            self._enqueue(Outgoing(message.group_openid, content, self._clock(), source='command'))
+
+    def _help_text(self) -> str:
+        commands = self.config.commands
+        prefix = commands.prefix
+        lines = [
+            'McQQBot 群服互通',
+            f'{prefix}help 显示本帮助',
+            f'{prefix}status 查看互通状态',
+            f'{prefix}whoami 查看自己的 openid',
+            '直接 @机器人 发言（或群开启全量消息后直接发言）即可转发到服务器',
+        ]
+        if commands.allow_mc_command:
+            lines.append(f'{prefix}cmd <命令1> / <命令2> ... 以控制台身份执行（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条）')
+        if commands.allow_mcdr_command:
+            lines.append(f'{prefix}mcdr <MCDR命令> 通过 MCDR 命令系统执行（仅管理员）')
+        configured = commands.help_text.strip()
+        if configured:
+            lines.append(configured)
+        return '\n'.join(lines)
+
+    def _status_text(self) -> str:
+        if self._status_provider is not None:
+            try:
+                return str(self._status_provider())
+            except Exception:
+                self.logger.exception('status_provider 调用失败')
+        snapshot = self.snapshot()
+        return (
+            f"互通状态：{'运行中' if snapshot['running'] else '已停止'}，"
+            f"待发送 {snapshot['queue']}，已发送 {snapshot['sent']}，"
+            f"失败 {snapshot['failed']}，丢弃 {snapshot['dropped']}"
+        )
+
+    # -------------------------------------------------------------- 发送线程
+
+    def _worker_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                first = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if first is None:
+                break
+            batch = self._collect_batch(first)
+            if self._stop.is_set():
+                break
+            for item in self._merge_batch(batch):
+                if self._stop.is_set():
+                    break
+                self._deliver(item)
+        self.logger.debug('QQ 发送线程已退出')
+
+    def _collect_batch(self, first: Outgoing) -> List[Outgoing]:
+        batch = [first]
+        window = self.config.bridge.merge_window_seconds
+        if window <= 0:
+            return batch
+        deadline = self._clock() + window
+        while len(batch) < _MERGE_BATCH_LIMIT:
+            timeout = deadline - self._clock()
+            if timeout <= 0:
+                break
+            try:
+                item = self._queue.get(timeout=timeout)
+            except queue.Empty:
+                break
+            if item is None:
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass
+                break
+            batch.append(item)
+        return batch
+
+    def _merge_batch(self, batch: Sequence[Outgoing]) -> List[Outgoing]:
+        if self.config.bridge.merge_window_seconds <= 0:
+            return list(batch)
+        merged: List[Outgoing] = []
+        buffers: Dict[str, Outgoing] = {}
+        for item in batch:
+            if item.source != 'chat':
+                merged.append(item)
+                buffers.pop(item.group_openid, None)
+                continue
+            existing = buffers.get(item.group_openid)
+            if existing is None:
+                copy = replace(item)
+                merged.append(copy)
+                buffers[item.group_openid] = copy
+            else:
+                existing.content = normalize(
+                    existing.content + '\n' + item.content,
+                    self.config.bridge.max_qq_length,
+                    allow_newlines=True,
+                )
+        return merged
+
+    def _deliver(self, item: Outgoing) -> None:
+        bridge = self.config.bridge
+        content = normalize(
+            item.content,
+            bridge.max_qq_length,
+            allow_newlines=item.source == 'chat' and bridge.merge_window_seconds > 0,
+        )
+        if not bridge.allow_urls:
+            content = self._strip_urls(content)
+        if not content:
+            return
+        try:
+            ok = self._send_content(item.group_openid, content)
+        except Exception:
+            self.logger.exception('发送 QQ 消息时出现未预期异常')
+            ok = False
+        if not ok:
+            self.failed += 1
+
+    def _send_content(self, group: str, content: str) -> bool:
+        mode = self.config.qq.reply_mode
+        if mode == 'passive':
+            window = self._passive_window(group)
+            if window is None:
+                self._warn_once(
+                    'passive-only:' + group,
+                    f'群 {group} 当前没有可用的被动回复窗口，消息被丢弃（qq.reply_mode=passive）',
+                )
+                return False
+            return self._send_passive(group, window, content) == 'sent'
+        if mode == 'active':
+            return self._send_active(group, content)
+
+        window = self._passive_window(group)
+        if window is not None:
+            result = self._send_passive(group, window, content)
+            if result == 'sent':
+                return True
+            if result == 'failed':
+                return False
+            # 'expired'：继续走主动消息
+        return self._send_active(group, content)
+
+    def _send_passive(self, group: str, window: PassiveWindow, content: str) -> str:
+        for attempt in range(3):
+            with self._lock:
+                seq = window.sent + 1
+            if seq > self.config.qq.passive_max_replies:
+                return 'expired'
+            self._wait_for_slot(group)
+            try:
+                self._sender.send_group_message(group, content, msg_id=window.msg_id, msg_seq=seq)
+            except QQApiError as exc:
+                if exc.is_duplicate:
+                    with self._lock:
+                        window.sent = max(window.sent, seq)
+                    self._mark_sent(group)
+                    return 'sent'
+                if exc.is_audit_pending:
+                    with self._lock:
+                        window.sent = seq
+                    self._mark_sent(group)
+                    self.logger.info('群 %s 的被动回复已提交人工审核（%s）', group, exc.code)
+                    return 'sent'
+                if exc.is_passive_expired:
+                    with self._lock:
+                        if self._windows.get(group) is window:
+                            self._windows.pop(group, None)
+                    self.logger.info('群 %s 的被动回复窗口已失效，将尝试主动消息', group)
+                    return 'expired'
+                if exc.is_rate_limited and attempt < 2:
+                    self._sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                self._log_api_error('被动回复', group, exc)
+                return 'failed'
+            except Exception as exc:
+                if attempt < 2:
+                    self._sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                self.logger.warning('被动回复网络异常（群 %s）：%s', group, exc)
+                return 'failed'
+            with self._lock:
+                window.sent = seq
+            self._mark_sent(group)
+            return 'sent'
+        return 'failed'
+
+    def _send_active(self, group: str, content: str) -> bool:
+        limit = self.config.qq.active_daily_limit
+        if limit <= 0:
+            self._warn_once(
+                'active-disabled:' + group,
+                f'群 {group} 没有可用的被动窗口，且 qq.active_daily_limit=0，消息被丢弃',
+            )
+            return False
+        if self._state.is_active_blocked(group):
+            self._warn_once(
+                'active-blocked:' + group,
+                f'群 {group} 今日主动消息已被平台拒绝，暂停主动推送；将等待下一次 @ 消息打开被动窗口',
+                interval=600.0,
+            )
+            return False
+        if not self._state.take_active(group, limit):
+            self._warn_once(
+                'active-quota:' + group,
+                f'群 {group} 今日主动消息配额（{limit} 条）已用完，后续消息只会在被动窗口内发送',
+                interval=600.0,
+            )
+            return False
+
+        for attempt in range(3):
+            self._wait_for_slot(group)
+            try:
+                self._sender.send_group_message(group, content)
+            except QQApiError as exc:
+                if exc.is_audit_pending:
+                    self._mark_sent(group)
+                    self.logger.info('群 %s 的主动消息已提交人工审核（%s）', group, exc.code)
+                    return True
+                if exc.is_active_forbidden:
+                    self._state.refund_active(group)
+                    self._state.block_active(group, exc.hint() or str(exc))
+                    return False
+                if exc.is_rate_limited and attempt < 2:
+                    self._sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                self._state.refund_active(group)
+                self._log_api_error('主动消息', group, exc)
+                return False
+            except Exception as exc:
+                if attempt < 2:
+                    self._sleep(min(2.0 * (attempt + 1), 5.0))
+                    continue
+                self._state.refund_active(group)
+                self.logger.warning('主动消息网络异常（群 %s）：%s', group, exc)
+                return False
+            self._mark_sent(group)
+            return True
+        self._state.refund_active(group)
+        return False
+
+    def _passive_window(self, group: str) -> Optional[PassiveWindow]:
+        with self._lock:
+            window = self._windows.get(group)
+            if window is None:
+                return None
+            if self._clock() >= window.expires_at or window.sent >= self.config.qq.passive_max_replies:
+                self._windows.pop(group, None)
+                return None
+            return window
+
+    def _wait_for_slot(self, group: str) -> None:
+        interval = self.config.qq.min_interval_seconds
+        if interval <= 0:
+            return
+        last = self._last_sent.get(group)
+        if last is None:
+            return
+        delay = interval - (self._clock() - last)
+        if delay > 0:
+            self._sleep(delay)
+
+    def _mark_sent(self, group: str) -> None:
+        self._last_sent[group] = self._clock()
+        self.sent += 1
+        self.logger.debug('已发送 QQ 消息（群 %s）', group)
+
+    # ---------------------------------------------------------------- 杂项
+
+    def _enqueue(self, item: Outgoing) -> None:
+        try:
+            self._queue.put_nowait(item)
+            return
+        except queue.Full:
+            pass
+        # 队列满：丢弃最旧的一条，保证最新聊天仍能送达
+        try:
+            self._queue.get_nowait()
+            self.dropped += 1
+        except queue.Empty:
+            pass
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            self.dropped += 1
+            self._warn_once('queue-full', 'QQ 发送队列持续满载，正在丢弃消息；请检查网络或降低服务器聊天频率')
+
+    def _is_duplicate(self, message_id: str) -> bool:
+        if not message_id:
+            return False
+        now = self._clock()
+        with self._lock:
+            while self._seen:
+                timestamp = next(iter(self._seen.values()))
+                if now - timestamp > _DEDUPE_TTL_SECONDS or len(self._seen) > _DEDUPE_MAX_SIZE:
+                    self._seen.popitem(last=False)
+                else:
+                    break
+            if message_id in self._seen:
+                return True
+            self._seen[message_id] = now
+            return False
+
+    def _strip_urls(self, text: str) -> str:
+        return self._url_pattern.sub('[链接]', text)
+
+    def _safe_call(self, callback: Optional[Callable[[str], None]], value: str, *, action: str) -> None:
+        if callback is None:
+            return
+        try:
+            callback(value)
+        except Exception:
+            self.logger.exception('%s失败', action)
+
+    def _log_api_error(self, action: str, group: str, exc: QQApiError) -> None:
+        hint = exc.hint()
+        self._warn_once(
+            f'api:{group}:{exc.code}',
+            f'{action}失败（群 {group}）：{exc}' + (f'（{hint}）' if hint else ''),
+            interval=300.0,
+        )
+
+    def _warn_once(self, key: str, message: str, interval: float = 60.0) -> None:
+        now = self._clock()
+        last = self._warn_times.get(key)
+        if last is not None and now - last < interval:
+            return
+        self._warn_times[key] = now
+        self.logger.warning(message)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            windows = {
+                group: {'sent': window.sent, 'expires_at': window.expires_at}
+                for group, window in self._windows.items()
+            }
+            member_count = len(self._members)
+        return {
+            'running': self.running,
+            'queue': self._queue.qsize(),
+            'sent': self.sent,
+            'failed': self.failed,
+            'dropped': self.dropped,
+            'windows': windows,
+            'member_count': member_count,
+            'active': self._state.snapshot(),
+            'uptime': max(0.0, self._clock() - self._started_at) if self._started_at else 0.0,
+        }
