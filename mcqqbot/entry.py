@@ -347,6 +347,8 @@ class McQQBotPlugin:
         content = (info.content or '').strip()
         if not content:
             return
+        if not info.is_player:
+            bridge.on_server_output(content)
         if self.config.notify.advancements:
             advancement = parse_advancement(content)
             if advancement is not None:

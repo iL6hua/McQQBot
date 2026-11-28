@@ -36,6 +36,9 @@ _DEDUPE_MAX_SIZE = 2048
 _MERGE_BATCH_LIMIT = 50
 _COMMAND_MAX_LENGTH = 256
 _MAX_BATCH_COMMANDS = 20
+_COMMAND_CAPTURE_QUIET_SECONDS = 0.8
+_COMMAND_CAPTURE_MAX_SECONDS = 5.0
+_COMMAND_CAPTURE_MAX_LINES = 50
 _COMMAND_BATCH_SEPARATOR = re.compile(r'\s+/\s+')
 _KNOWN_COMMAND_NAMES = frozenset({
     'help', '?', '帮助',
@@ -75,6 +78,15 @@ class PassiveWindow:
     msg_id: str
     expires_at: float
     sent: int = 0
+
+
+@dataclass
+class _CommandCapture:
+    message: GroupMessage
+    commands: List[str]
+    deadline: float
+    lines: List[str]
+    timer: Optional[threading.Timer] = None
 
 
 class Bridge:
@@ -117,6 +129,8 @@ class Bridge:
         self._warn_times: Dict[str, float] = {}
         self._members: Dict[str, str] = {}
         self._member_limit = 200
+        self._command_capture: Optional[_CommandCapture] = None
+        self._command_capture_lock = threading.Lock()
         self._block_patterns = [re.compile(pattern) for pattern in config.bridge.block_patterns]
         self._url_pattern = re.compile(r'(?:https?://|www\.)[^\s\u3000]+', re.IGNORECASE)
         self._template_error_logged = False
@@ -136,6 +150,11 @@ class Bridge:
         self._worker.start()
 
     def stop(self, timeout: float = 3.0) -> None:
+        with self._command_capture_lock:
+            capture = self._command_capture
+            self._command_capture = None
+            if capture is not None and capture.timer is not None:
+                capture.timer.cancel()
         self._stop.set()
         try:
             self._queue.put_nowait(None)
@@ -491,6 +510,10 @@ class Bridge:
                 self._reply(message, f'第 {index} 条命令过长或包含非法字符，已拒绝')
                 return
 
+        if not self._begin_command_capture(message, batch):
+            self._reply(message, '上一条 #cmd 还在收集输出，请稍候再试')
+            return
+
         for command in batch:
             self.logger.warning(
                 '管理员 %s（%s）通过 QQ 执行服务器命令：%s',
@@ -499,11 +522,7 @@ class Bridge:
                 command,
             )
             self._safe_call(self._command_sink, command, action='执行服务器命令')
-
-        if len(batch) == 1:
-            self._reply(message, f'已发送到服务器控制台：/{batch[0]}')
-        else:
-            self._reply(message, f'已发送 {len(batch)} 条命令到服务器控制台')
+        self._schedule_command_capture_flush()
 
     @staticmethod
     def _split_mc_commands(argument: str) -> List[str]:
@@ -515,6 +534,65 @@ class Bridge:
         parts = _COMMAND_BATCH_SEPARATOR.split(argument.strip())
         commands = [part.strip().lstrip('/').strip() for part in parts]
         return [command for command in commands if command]
+
+    def _begin_command_capture(self, message: GroupMessage, commands: List[str]) -> bool:
+        with self._command_capture_lock:
+            if self._command_capture is not None:
+                return False
+            self._command_capture = _CommandCapture(
+                message=message,
+                commands=list(commands),
+                deadline=time.monotonic() + _COMMAND_CAPTURE_MAX_SECONDS,
+                lines=[],
+            )
+        return True
+
+    def _schedule_command_capture_flush(self, capture: Optional[_CommandCapture] = None) -> None:
+        with self._command_capture_lock:
+            current = capture or self._command_capture
+            if current is None or self._command_capture is not current:
+                return
+            if current.timer is not None:
+                current.timer.cancel()
+            remaining = max(0.0, current.deadline - time.monotonic())
+            delay = min(_COMMAND_CAPTURE_QUIET_SECONDS, remaining)
+            timer = threading.Timer(delay, self._flush_command_capture)
+            timer.daemon = True
+            current.timer = timer
+            timer.start()
+
+    def on_server_output(self, content: str) -> None:
+        """服务器日志行入口；如果正在等待 #cmd 的返回，就收集起来。"""
+        text = normalize(content, max_length=500, allow_newlines=False)
+        if not text:
+            return
+        with self._command_capture_lock:
+            capture = self._command_capture
+            if capture is None:
+                return
+            capture.lines.append(text)
+            if len(capture.lines) > _COMMAND_CAPTURE_MAX_LINES:
+                del capture.lines[:-_COMMAND_CAPTURE_MAX_LINES]
+        self._schedule_command_capture_flush(capture)
+
+    def _flush_command_capture(self) -> None:
+        with self._command_capture_lock:
+            capture = self._command_capture
+            if capture is None:
+                return
+            self._command_capture = None
+            if capture.timer is not None:
+                capture.timer.cancel()
+            lines = list(capture.lines)
+
+        command_text = ' / '.join('/' + command for command in capture.commands)
+        if lines:
+            header = f'{command_text} 返回：'
+            body = ' / '.join(lines)
+        else:
+            header = f'{command_text} 已发送'
+            body = '未收到服务器返回内容'
+        self._reply(capture.message, f'{header} {body}', allow_newlines=True)
 
     def _handle_mcdr_command(self, message: GroupMessage, argument: str) -> None:
         """通过 MCDR 命令系统执行 ``!!`` 命令，并把回复转发回 QQ。"""
@@ -556,8 +634,8 @@ class Bridge:
             self.logger.exception('提交 MCDR 命令失败')
             self._reply(message, f'执行 MCDR 命令失败：{exc}')
 
-    def _reply(self, message: GroupMessage, text: str) -> None:
-        content = normalize(text, self.config.bridge.max_qq_length)
+    def _reply(self, message: GroupMessage, text: str, *, allow_newlines: bool = False) -> None:
+        content = normalize(text, self.config.bridge.max_qq_length, allow_newlines=allow_newlines)
         if content:
             self._enqueue(Outgoing(message.group_openid, content, self._clock(), source='command'))
 
@@ -572,7 +650,7 @@ class Bridge:
             f'{prefix}send <消息> 发送到游戏（全量消息模式会自动转发）',
         ]
         if commands.allow_mc_command:
-            lines.append(f'{prefix}cmd <命令1> / <命令2> ... 以控制台身份执行（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条）')
+            lines.append(f'{prefix}cmd <命令1> / <命令2> ... 以控制台身份执行（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条，返回结果回传 QQ）')
         if commands.allow_mcdr_command:
             lines.append(f'{prefix}mcdr <MCDR命令> 通过 MCDR 命令系统执行（仅管理员）')
         configured = commands.help_text.strip()

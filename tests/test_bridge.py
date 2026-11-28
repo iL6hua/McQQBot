@@ -516,7 +516,49 @@ def test_mc_command_accepts_leading_slash():
     bridge, _, _, commands, _ = make_bridge(config)
     bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd /time set day', message_id='M1'))
     assert commands == ['time set day']
-    assert '已发送到服务器控制台' in bridge._queue.get_nowait().content
+    bridge.on_server_output('Set the time to day')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert '/time set day' in content
+    assert 'Set the time to day' in content
+
+
+def test_mc_command_output_is_replied():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    bridge, _, _, _, _ = make_bridge(config)
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd list', message_id='M1'))
+    bridge.on_server_output('There are 0 of a max of 20 players online:')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert '/list' in content
+    assert 'There are 0 of a max of 20 players online:' in content
+
+
+def test_mc_command_batch_output_uses_slash_separator():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    bridge, _, _, _, _ = make_bridge(config)
+    bridge.on_qq_event(
+        'GROUP_AT_MESSAGE_CREATE',
+        qq_event('#cmd /time set day / /time set night', message_id='M1'),
+    )
+    bridge.on_server_output('Set the time to 1000')
+    bridge.on_server_output('Set the time to 13000')
+    bridge.on_server_output('No player was found')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == (
+        '/time set day / /time set night 返回： '
+        'Set the time to 1000 / Set the time to 13000 / No player was found'
+    )
+
+
+def test_mc_command_without_output_replies_fallback():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    bridge, _, _, _, _ = make_bridge(config)
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd say hi', message_id='M1'))
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert '未收到服务器返回内容' in content
 
 
 def test_mc_command_batch_executes_all():
@@ -527,7 +569,11 @@ def test_mc_command_batch_executes_all():
         qq_event('#cmd say hi / time set day / weather clear', message_id='M1'),
     )
     assert commands == ['say hi', 'time set day', 'weather clear']
-    assert '已发送 3 条命令' in bridge._queue.get_nowait().content
+    bridge.on_server_output('Batch output')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert '/say hi / /time set day / /weather clear' in content
+    assert 'Batch output' in content
 
 
 def test_mc_command_batch_keeps_urls_together():
