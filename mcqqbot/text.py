@@ -76,6 +76,7 @@ def normalize(
     max_length: int = 1200,
     *,
     allow_newlines: bool = False,
+    preserve_blank_lines: bool = False,
     remove_format_codes: bool = True,
 ) -> str:
     """把任意文本规整成安全、定长的单行（或受控多行）文本。
@@ -83,6 +84,7 @@ def normalize(
     :param text: 原始文本。
     :param max_length: 最大字符数，超过后截断并补 ``…``。
     :param allow_newlines: 是否保留换行；为 ``False`` 时换行会变成空格。
+    :param preserve_blank_lines: 保留连续换行（用于命令结果的分组空行）。
     :param remove_format_codes: 是否移除 ``§`` 格式符。
     """
     if not text:
@@ -90,7 +92,8 @@ def normalize(
     text = _CONTROL_RE.sub('', text)
     if allow_newlines:
         text = _NEWLINE_RE.sub('\n', text)
-        text = _MULTI_NEWLINE_RE.sub('\n', text)
+        if not preserve_blank_lines:
+            text = _MULTI_NEWLINE_RE.sub('\n', text)
     else:
         text = _NEWLINE_RE.sub(' ', text)
     if remove_format_codes:

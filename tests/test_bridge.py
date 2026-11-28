@@ -2,7 +2,7 @@ import json
 import logging
 import time
 
-from mcqqbot.bridge import Bridge
+from mcqqbot.bridge import Bridge, Outgoing
 from mcqqbot.config import AppConfig
 from mcqqbot.qq.errors import QQApiError
 
@@ -519,8 +519,7 @@ def test_mc_command_accepts_leading_slash():
     bridge.on_server_output('Set the time to day')
     bridge._flush_command_capture()
     content = bridge._queue.get_nowait().content
-    assert '/time set day' in content
-    assert 'Set the time to day' in content
+    assert content == 'Set the time to day'
 
 
 def test_mc_command_output_is_replied():
@@ -530,26 +529,40 @@ def test_mc_command_output_is_replied():
     bridge.on_server_output('There are 0 of a max of 20 players online:')
     bridge._flush_command_capture()
     content = bridge._queue.get_nowait().content
-    assert '/list' in content
-    assert 'There are 0 of a max of 20 players online:' in content
+    assert content == 'There are 0 of a max of 20 players online:'
 
 
-def test_mc_command_batch_output_uses_slash_separator():
+def test_mc_command_batch_output_uses_blank_line():
     config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
     bridge, _, _, _, _ = make_bridge(config)
     bridge.on_qq_event(
         'GROUP_AT_MESSAGE_CREATE',
-        qq_event('#cmd /time set day / /time set night', message_id='M1'),
+        qq_event('#cmd /time set day / /time set night / /tick rate 20', message_id='M1'),
     )
     bridge.on_server_output('Set the time to 1000')
     bridge.on_server_output('Set the time to 13000')
-    bridge.on_server_output('No player was found')
+    bridge.on_server_output('Set the target tick rate to 20.0 per second')
     bridge._flush_command_capture()
     content = bridge._queue.get_nowait().content
     assert content == (
-        '/time set day / /time set night 返回： '
-        'Set the time to 1000 / Set the time to 13000 / No player was found'
+        'Set the time to 1000\n\n'
+        'Set the time to 13000\n\n'
+        'Set the target tick rate to 20.0 per second'
     )
+
+
+def test_mc_command_two_results_use_one_blank_line():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    bridge, _, _, _, _ = make_bridge(config)
+    bridge.on_qq_event(
+        'GROUP_AT_MESSAGE_CREATE',
+        qq_event('#cmd time set day / time set night', message_id='M1'),
+    )
+    bridge.on_server_output('Set the time to 1000')
+    bridge.on_server_output('Set the time to 13000')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == 'Set the time to 1000\n\nSet the time to 13000'
 
 
 def test_mc_command_without_output_replies_fallback():
@@ -572,8 +585,77 @@ def test_mc_command_batch_executes_all():
     bridge.on_server_output('Batch output')
     bridge._flush_command_capture()
     content = bridge._queue.get_nowait().content
-    assert '/say hi / /time set day / /weather clear' in content
-    assert 'Batch output' in content
+    assert content == 'Batch output'
+
+
+def test_mc_command_hybrid_mcdr_and_server():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    config.commands.allow_mcdr_command = True
+    mcdr_calls = []
+
+    def mcdr_sink(command, deliver):
+        mcdr_calls.append(command)
+        deliver('MCDR output')
+
+    bridge, _, _, commands, _ = make_bridge(config, mcdr_sink=mcdr_sink)
+    bridge.on_qq_event(
+        'GROUP_AT_MESSAGE_CREATE',
+        qq_event('#cmd !!pb / time set day', message_id='M1'),
+    )
+    assert mcdr_calls == ['!!pb']
+    assert commands == ['time set day']
+    bridge.on_server_output('Server output')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == 'MCDR output\n\nServer output'
+
+
+def test_mcdr_only_groups_exactly_and_ignores_server_logs():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    config.commands.allow_mcdr_command = True
+
+    def mcdr_sink(command, deliver):
+        if command == '!!pb list':
+            deliver('PB output')
+        else:
+            deliver('MCDR line one\nMCDR line two')
+
+    bridge, _, _, _, _ = make_bridge(config, mcdr_sink=mcdr_sink)
+    bridge.on_qq_event(
+        'GROUP_AT_MESSAGE_CREATE',
+        qq_event('#cmd !!pb list / !!MCDR status', message_id='M1'),
+    )
+    bridge.on_server_output('No player was found')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == 'PB output\n\nMCDR line one\nMCDR line two'
+
+
+def test_no_player_diagnostic_from_tellraw_is_filtered():
+    config = make_config(commands__allow_mc_command=True, commands__admins=['MEMBER'])
+    bridge, _, _, _, _ = make_bridge(config)
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd list', message_id='M1'))
+    bridge.on_server_output('No player was found')
+    bridge.on_server_output('There are 0 of a max of 20 players online:')
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == 'There are 0 of a max of 20 players online:'
+
+
+def test_run_console_commands_direct_output_preserves_newlines():
+    bridge, _, _, _, _ = make_bridge()
+    outputs = []
+    bridge.run_console_commands('time set day / list', outputs.append, direct=True)
+    bridge.on_server_output('Set the time to 1000')
+    bridge.on_server_output('There are 0 of a max of 20 players online:')
+    bridge._flush_command_capture()
+    assert outputs == ['Set the time to 1000\n\nThere are 0 of a max of 20 players online:']
+
+
+def test_command_output_preserves_newlines_when_delivered():
+    bridge, sender, _, _, _ = make_bridge()
+    bridge._deliver(Outgoing('G1', 'line one\nline two', 1000.0, source='command'))
+    assert sender.calls[0]['content'] == 'line one\nline two'
 
 
 def test_mc_command_batch_keeps_urls_together():

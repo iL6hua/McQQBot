@@ -39,6 +39,7 @@ _MAX_BATCH_COMMANDS = 20
 _COMMAND_CAPTURE_QUIET_SECONDS = 0.8
 _COMMAND_CAPTURE_MAX_SECONDS = 5.0
 _COMMAND_CAPTURE_MAX_LINES = 50
+_IGNORED_SERVER_OUTPUT = frozenset({'No player was found'})
 _COMMAND_BATCH_SEPARATOR = re.compile(r'\s+/\s+')
 _KNOWN_COMMAND_NAMES = frozenset({
     'help', '?', '帮助',
@@ -82,10 +83,15 @@ class PassiveWindow:
 
 @dataclass
 class _CommandCapture:
-    message: GroupMessage
+    reply: Callable[[str], None]
     commands: List[str]
     deadline: float
-    lines: List[str]
+    groups: List[List[str]]
+    server_lines: List[str]
+    errors: List[str]
+    pending_mcdr: int = 0
+    has_server_commands: bool = False
+    direct: bool = False
     timer: Optional[threading.Timer] = None
 
 
@@ -489,40 +495,30 @@ class Bridge:
     def _handle_mc_command(self, message: GroupMessage, argument: str) -> None:
         commands = self.config.commands
         if not commands.allow_mc_command:
-            self._reply(message, '管理员未开启从 QQ 执行服务器命令（commands.allow_mc_command=false）')
+            self._reply(message, '管理员未开启从 QQ 执行命令（commands.allow_mc_command=false）')
             return
         if not self._is_admin(message):
             self._reply(message, '你没有执行服务器命令的权限')
             return
-        if self._command_sink is None:
-            self._reply(message, '当前插件未接入命令执行接口')
-            return
 
-        batch = self._split_mc_commands(argument)
-        if not batch:
-            self._reply(message, f'用法：{commands.prefix}cmd <服务器命令> [ / <命令2> ... ]')
-            return
-        if len(batch) > _MAX_BATCH_COMMANDS:
-            self._reply(message, f'一次最多执行 {_MAX_BATCH_COMMANDS} 条命令')
-            return
-        for index, command in enumerate(batch, 1):
-            if len(command) > _COMMAND_MAX_LENGTH or '\n' in command or '\r' in command:
-                self._reply(message, f'第 {index} 条命令过长或包含非法字符，已拒绝')
-                return
-
-        if not self._begin_command_capture(message, batch):
-            self._reply(message, '上一条 #cmd 还在收集输出，请稍候再试')
-            return
-
-        for command in batch:
+        def log_command(command: str) -> None:
             self.logger.warning(
-                '管理员 %s（%s）通过 QQ 执行服务器命令：%s',
+                '管理员 %s（%s）通过 QQ 执行命令：%s',
                 self._member_name(message),
                 message.member_openid,
                 command,
             )
-            self._safe_call(self._command_sink, command, action='执行服务器命令')
-        self._schedule_command_capture_flush()
+
+        self.run_console_commands(
+            argument,
+            lambda text: self._reply(
+                message,
+                text,
+                allow_newlines=True,
+                preserve_blank_lines=True,
+            ),
+            log=log_command,
+        )
 
     @staticmethod
     def _split_mc_commands(argument: str) -> List[str]:
@@ -535,15 +531,91 @@ class Bridge:
         commands = [part.strip().lstrip('/').strip() for part in parts]
         return [command for command in commands if command]
 
-    def _begin_command_capture(self, message: GroupMessage, commands: List[str]) -> bool:
+    def run_console_commands(
+        self,
+        argument: str,
+        reply: Callable[[str], None],
+        *,
+        log: Optional[Callable[[str], None]] = None,
+        direct: bool = False,
+    ) -> None:
+        """执行 ``/`` 服务器命令与 ``!!`` MCDR 命令的混合批次。"""
+        commands = self.config.commands
+        batch = self._split_mc_commands(argument)
+        if not batch:
+            reply(f'用法：{commands.prefix}cmd <命令1> [ / <命令2> ... ]')
+            return
+        if len(batch) > _MAX_BATCH_COMMANDS:
+            reply(f'一次最多执行 {_MAX_BATCH_COMMANDS} 条命令')
+            return
+        for index, command in enumerate(batch, 1):
+            if len(command) > _COMMAND_MAX_LENGTH or '\n' in command or '\r' in command:
+                reply(f'第 {index} 条命令过长或包含非法字符，已拒绝')
+                return
+
+        if self._command_sink is None and self._mcdr_command_sink is None:
+            reply('当前插件未接入命令执行接口')
+            return
+        has_server = any(not command.startswith('!!') for command in batch)
+        mcdr_indices = [
+            index
+            for index, command in enumerate(batch)
+            if command.startswith('!!')
+            and not ' '.join(command.split()).lower().startswith('!!mcqq cmd')
+        ]
+        pending_mcdr = len(mcdr_indices) if self._mcdr_command_sink is not None else 0
+        if not self._begin_command_capture(batch, reply, pending_mcdr, has_server, direct=direct):
+            reply('上一条 cmd 还在收集输出，请稍候再试')
+            return
+
+        for index, command in enumerate(batch):
+            normalized = ' '.join(command.split()).lower()
+            if normalized.startswith('!!mcqq cmd'):
+                self._append_error_output('不能通过 !!mcqq cmd 递归执行自身')
+                continue
+            if log is not None:
+                log(command)
+            if command.startswith('!!'):
+                if self._mcdr_command_sink is None:
+                    self._append_error_output('当前插件未接入 MCDR 命令接口')
+                else:
+                    try:
+                        self._mcdr_command_sink(
+                            command,
+                            lambda text, target=index: self._append_mcdr_output(target, text),
+                        )
+                    except Exception as exc:
+                        self.logger.exception('提交 MCDR 命令失败')
+                        self._append_mcdr_output(index, f'执行失败：{exc}')
+            else:
+                if self._command_sink is None:
+                    self._append_error_output('当前插件未接入服务器命令接口')
+                else:
+                    self._safe_call(self._command_sink, command, action='执行服务器命令')
+        self._schedule_command_capture_flush()
+
+    def _begin_command_capture(
+        self,
+        commands: List[str],
+        reply: Callable[[str], None],
+        pending_mcdr: int,
+        has_server_commands: bool,
+        *,
+        direct: bool = False,
+    ) -> bool:
         with self._command_capture_lock:
             if self._command_capture is not None:
                 return False
             self._command_capture = _CommandCapture(
-                message=message,
+                reply=reply,
                 commands=list(commands),
                 deadline=time.monotonic() + _COMMAND_CAPTURE_MAX_SECONDS,
-                lines=[],
+                groups=[[] for _ in commands],
+                server_lines=[],
+                errors=[],
+                pending_mcdr=pending_mcdr,
+                has_server_commands=has_server_commands,
+                direct=direct,
             )
         return True
 
@@ -555,25 +627,66 @@ class Bridge:
             if current.timer is not None:
                 current.timer.cancel()
             remaining = max(0.0, current.deadline - time.monotonic())
-            delay = min(_COMMAND_CAPTURE_QUIET_SECONDS, remaining)
+            if current.pending_mcdr > 0:
+                delay = remaining
+            else:
+                delay = min(_COMMAND_CAPTURE_QUIET_SECONDS, remaining)
             timer = threading.Timer(delay, self._flush_command_capture)
             timer.daemon = True
             current.timer = timer
             timer.start()
 
     def on_server_output(self, content: str) -> None:
-        """服务器日志行入口；如果正在等待 #cmd 的返回，就收集起来。"""
-        text = normalize(content, max_length=500, allow_newlines=False)
-        if not text:
+        """服务器日志行入口；只在批次包含服务器命令时收集。"""
+        self._append_server_output(content)
+
+    def _append_server_output(self, content: str) -> None:
+        lines = [
+            line
+            for line in self._normalize_output_lines(content)
+            if line not in _IGNORED_SERVER_OUTPUT
+        ]
+        if not lines:
+            return
+        with self._command_capture_lock:
+            capture = self._command_capture
+            if capture is None or not capture.has_server_commands:
+                return
+            capture.server_lines.extend(lines)
+            if len(capture.server_lines) > _COMMAND_CAPTURE_MAX_LINES:
+                del capture.server_lines[:-_COMMAND_CAPTURE_MAX_LINES]
+        self._schedule_command_capture_flush(capture)
+
+    def _append_mcdr_output(self, index: int, content: str) -> None:
+        lines = self._normalize_output_lines(content)
+        with self._command_capture_lock:
+            capture = self._command_capture
+            if capture is None:
+                return
+            if capture.pending_mcdr > 0:
+                capture.pending_mcdr -= 1
+            if 0 <= index < len(capture.groups):
+                capture.groups[index].extend(lines)
+        self._schedule_command_capture_flush(capture)
+
+    def _append_error_output(self, content: str) -> None:
+        lines = self._normalize_output_lines(content)
+        if not lines:
             return
         with self._command_capture_lock:
             capture = self._command_capture
             if capture is None:
                 return
-            capture.lines.append(text)
-            if len(capture.lines) > _COMMAND_CAPTURE_MAX_LINES:
-                del capture.lines[:-_COMMAND_CAPTURE_MAX_LINES]
+            capture.errors.extend(lines)
         self._schedule_command_capture_flush(capture)
+
+    @staticmethod
+    def _normalize_output_lines(content: str) -> List[str]:
+        lines = [
+            normalize(line, max_length=500, allow_newlines=False)
+            for line in (content or '').splitlines()
+        ]
+        return [line for line in lines if line]
 
     def _flush_command_capture(self) -> None:
         with self._command_capture_lock:
@@ -583,16 +696,47 @@ class Bridge:
             self._command_capture = None
             if capture.timer is not None:
                 capture.timer.cancel()
-            lines = list(capture.lines)
+            groups = [list(group) for group in capture.groups]
+            server_lines = list(capture.server_lines)
+            errors = list(capture.errors)
 
-        command_text = ' / '.join('/' + command for command in capture.commands)
-        if lines:
-            header = f'{command_text} 返回：'
-            body = ' / '.join(lines)
-        else:
-            header = f'{command_text} 已发送'
-            body = '未收到服务器返回内容'
-        self._reply(capture.message, f'{header} {body}', allow_newlines=True)
+        if capture.has_server_commands and server_lines:
+            server_indices = [
+                index
+                for index, command in enumerate(capture.commands)
+                if not command.startswith('!!')
+            ]
+            chunks = self._group_command_lines(server_lines, len(server_indices))
+            for index, chunk in zip(server_indices, chunks):
+                groups[index].extend(chunk)
+
+        parts = ['\n'.join(group) for group in groups if group]
+        if errors:
+            parts.insert(0, '\n'.join(errors))
+        text = '\n\n'.join(part for part in parts if part)
+
+        if not text:
+            display = [
+                command if command.startswith('!!') else '/' + command
+                for command in capture.commands
+            ]
+            text = f'已执行：{" / ".join(display)}，未收到服务器返回内容'
+        try:
+            capture.reply(text)
+        except Exception:
+            self.logger.exception('回传 cmd 执行结果失败')
+
+    @staticmethod
+    def _group_command_lines(lines: List[str], command_count: int) -> List[List[str]]:
+        """把服务器输出按服务器命令数量尽量均匀分组。"""
+        if command_count <= 1 or not lines:
+            return [lines]
+        groups = []
+        for index in range(command_count):
+            start = index * len(lines) // command_count
+            end = (index + 1) * len(lines) // command_count
+            groups.append(lines[start:end])
+        return groups
 
     def _handle_mcdr_command(self, message: GroupMessage, argument: str) -> None:
         """通过 MCDR 命令系统执行 ``!!`` 命令，并把回复转发回 QQ。"""
@@ -626,7 +770,12 @@ class Bridge:
 
         def deliver(text: str) -> None:
             content = (text or '').strip()
-            self._reply(message, content or f'已执行：{command}')
+            self._reply(
+                message,
+                content or f'已执行：{command}',
+                allow_newlines=True,
+                preserve_blank_lines=True,
+            )
 
         try:
             self._mcdr_command_sink(command, deliver)
@@ -634,8 +783,20 @@ class Bridge:
             self.logger.exception('提交 MCDR 命令失败')
             self._reply(message, f'执行 MCDR 命令失败：{exc}')
 
-    def _reply(self, message: GroupMessage, text: str, *, allow_newlines: bool = False) -> None:
-        content = normalize(text, self.config.bridge.max_qq_length, allow_newlines=allow_newlines)
+    def _reply(
+        self,
+        message: GroupMessage,
+        text: str,
+        *,
+        allow_newlines: bool = False,
+        preserve_blank_lines: bool = False,
+    ) -> None:
+        content = normalize(
+            text,
+            self.config.bridge.max_qq_length,
+            allow_newlines=allow_newlines,
+            preserve_blank_lines=preserve_blank_lines,
+        )
         if content:
             self._enqueue(Outgoing(message.group_openid, content, self._clock(), source='command'))
 
@@ -650,7 +811,7 @@ class Bridge:
             f'{prefix}send <消息> 发送到游戏（全量消息模式会自动转发）',
         ]
         if commands.allow_mc_command:
-            lines.append(f'{prefix}cmd <命令1> / <命令2> ... 以控制台身份执行（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条，返回结果回传 QQ）')
+            lines.append(f'{prefix}cmd <命令1> / <命令2> ... 在服务端控制台执行命令（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条，返回结果回传 QQ）')
         if commands.allow_mcdr_command:
             lines.append(f'{prefix}mcdr <MCDR命令> 通过 MCDR 命令系统执行（仅管理员）')
         configured = commands.help_text.strip()
@@ -741,7 +902,11 @@ class Bridge:
         content = normalize(
             item.content,
             bridge.max_qq_length,
-            allow_newlines=item.source == 'chat' and bridge.merge_window_seconds > 0,
+            allow_newlines=(
+                item.source == 'command'
+                or (item.source == 'chat' and bridge.merge_window_seconds > 0)
+            ),
+            preserve_blank_lines=item.source == 'command',
         )
         if not bridge.allow_urls:
             content = self._strip_urls(content)

@@ -64,6 +64,24 @@ class QQCommandSource(CommandSource):
             self._replies.append(text)
 
 
+class _LogCaptureHandler(logging.Handler):
+    """捕获 MCDR 插件写到日志里的输出（例如 PB 的备份列表）。"""
+
+    def __init__(self, lines: list):
+        super().__init__(level=logging.INFO)
+        self._lines = lines
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.name.startswith(('mcdreforged', 'mcqqbot')):
+            return
+        try:
+            text = record.getMessage()
+        except Exception:
+            return
+        if text.strip():
+            self._lines.append(text.strip())
+
+
 class McQQBotPlugin:
     def __init__(self, server: PluginServerInterface):
         self.server = server
@@ -76,6 +94,7 @@ class McQQBotPlugin:
         self.geo: Optional[GeoResolver] = None
         self._config_error = ''
         self._mcdr_command_prefix = '!!'
+        self._mcdr_log_quiet_seconds = 0.8
 
     # -------------------------------------------------------------- 生命周期
 
@@ -266,19 +285,38 @@ class McQQBotPlugin:
         self._run_on_executor(run)
 
     def _execute_mcdr_command(self, command: str, callback) -> None:
-        """在 MCDR 任务线程执行 ``!!`` 命令，并通过 callback 回传输出。"""
+        """执行 ``!!`` 命令，捕获 source 回复与插件日志后回调。"""
         def run() -> None:
             replies = []
+            logs = []
+            handler = _LogCaptureHandler(logs)
+            root_logger = logging.getLogger()
+            root_logger.addHandler(handler)
             try:
                 self.server.execute_command(command, QQCommandSource(self.server, replies))
             except Exception as exc:
                 self.logger.exception('执行 MCDR 命令失败：%s', command)
                 replies.append(f'执行失败：{exc}')
-            text = '\n'.join(replies).strip()
-            try:
-                callback(text)
-            except Exception:
-                self.logger.exception('回传 MCDR 命令结果失败')
+
+            def finish() -> None:
+                try:
+                    root_logger.removeHandler(handler)
+                except Exception:
+                    pass
+                lines = []
+                for text in replies + logs:
+                    for line in str(text).splitlines():
+                        line = line.strip()
+                        if line and line not in lines:
+                            lines.append(line)
+                try:
+                    callback('\n'.join(lines))
+                except Exception:
+                    self.logger.exception('回传 MCDR 命令结果失败')
+
+            timer = threading.Timer(self._mcdr_log_quiet_seconds, finish)
+            timer.daemon = True
+            timer.start()
 
         try:
             self.server.schedule_task(run)
@@ -295,6 +333,22 @@ class McQQBotPlugin:
                 source.reply(text)
             except Exception:
                 self.logger.exception('回复命令来源失败')
+
+        self._run_on_executor(reply)
+
+    def _reply_lines_later(self, source: CommandSource, text: str) -> None:
+        """直接按行回复，保留命令之间的空行。"""
+        lines = (text or '').splitlines()
+        if not lines:
+            lines = ['']
+
+        def reply() -> None:
+            for line in lines:
+                try:
+                    # 空行用单个空格占位，确保游戏聊天里能看到分隔
+                    source.reply(line if line.strip() else ' ')
+                except Exception:
+                    self.logger.exception('回复命令来源失败')
 
         self._run_on_executor(reply)
 
@@ -463,6 +517,12 @@ class McQQBotPlugin:
                 .runs(self._cmd_members)
             )
             .then(
+                Literal('cmd')
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
+                .runs(self._cmd_cmd)
+                .then(GreedyText('command').runs(self._cmd_cmd))
+            )
+            .then(
                 Literal('mcdr')
                 .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .runs(self._cmd_mcdr)
@@ -482,7 +542,7 @@ class McQQBotPlugin:
         self.server.register_command(tree)
         self.server.register_help_message(
             COMMAND_PREFIX,
-            'QQ 群互通管理：status / members / send <消息> / mcdr <MCDR命令> / reload / reconnect',
+            'QQ 群互通管理：status / members / cmd <命令> / send <消息> / mcdr <MCDR命令> / reload / reconnect',
         )
 
     def _cmd_help(self, source: CommandSource) -> None:
@@ -490,8 +550,9 @@ class McQQBotPlugin:
             f'McQQBot v{__version__}\n'
             f'{COMMAND_PREFIX} status 查看状态\n'
             f'{COMMAND_PREFIX} members 查看已记录的 QQ 成员 openid（权限 3）\n'
+            f'{COMMAND_PREFIX} cmd <命令1> / <命令2> 执行服务器/MCDR 命令（权限 3）\n'
             f'{COMMAND_PREFIX} send <消息> 向 QQ 群发送消息（权限 3）\n'
-            f'{COMMAND_PREFIX} mcdr <MCDR命令> 以当前权限执行 MCDR 命令（权限 3）\n'
+            f'{COMMAND_PREFIX} mcdr <MCDR命令> 以 owner 权限执行 MCDR 命令（权限 3）\n'
             f'{COMMAND_PREFIX} reload 重载配置并重启机器人（权限 3）\n'
             f'{COMMAND_PREFIX} reconnect 重连 QQ 网关（权限 3）'
         )
@@ -513,6 +574,32 @@ class McQQBotPlugin:
             lines.append(f'……共 {len(members)} 人，仅显示最近 50 个')
         source.reply('\n'.join(lines))
 
+    def _cmd_cmd(self, source: CommandSource, context: dict) -> None:
+        if not source.has_permission(PermissionLevel.ADMIN):
+            source.reply(f'权限不足：至少需要 admin 权限才能使用 {COMMAND_PREFIX} cmd')
+            return
+        if self.bridge is None:
+            source.reply('McQQBot 未启动')
+            return
+        argument = str(context.get('command') or '').strip()
+        if not argument:
+            source.reply(f'用法：{COMMAND_PREFIX} cmd <命令1> [ / <命令2> ... ]')
+            return
+
+        def log_command(command: str) -> None:
+            self.logger.warning(
+                '管理员 %s 通过游戏内命令执行：%s',
+                getattr(source, 'player', None) or '控制台',
+                command,
+            )
+
+        self.bridge.run_console_commands(
+            argument,
+            lambda text: self._reply_lines_later(source, text),
+            log=log_command,
+            direct=True,
+        )
+
     def _cmd_mcdr(self, source: CommandSource, context: dict) -> None:
         if not source.has_permission(PermissionLevel.ADMIN):
             source.reply(f'权限不足：至少需要 admin 权限才能使用 {COMMAND_PREFIX} mcdr')
@@ -529,11 +616,12 @@ class McQQBotPlugin:
         if ' '.join(command.split()).lower().startswith('!!mcqq mcdr'):
             source.reply(f'不能通过 {COMMAND_PREFIX} mcdr 递归执行自身')
             return
-        try:
-            self.server.execute_command(command, source)
-        except Exception as exc:
-            self.logger.exception('游戏内执行 MCDR 命令失败：%s', command)
-            source.reply(f'执行 MCDR 命令失败：{exc}')
+
+        def deliver(text: str) -> None:
+            content = text.strip()
+            self._reply_lines_later(source, content or f'已执行：{command}')
+
+        self._execute_mcdr_command(command, deliver)
 
     def _cmd_send(self, source: CommandSource, context: dict) -> None:
         if self.bridge is None:

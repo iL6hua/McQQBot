@@ -17,7 +17,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 - **游戏 → QQ**：玩家聊天按模板转发到配置的 QQ 群；可过滤前缀/正则、自动替换链接、多条合并。
 - **QQ → 游戏**：开启「接收全量消息」后普通群聊会自动转发；只 @机器人 时用 `#send <消息>` 发送。两种模式都支持 `@机器人#help` / `@机器人 #help` 这类“@ 后跟命令”的写法。
-- **群内命令**：`#help`、`#status`；管理员可选开启 `#cmd <命令>` 执行服务器控制台命令（支持 `命令1 / 命令2` 批量，结果回传 QQ），以及 `#mcdr <命令>` 执行 MCDR 命令。
+- **群内命令**：`#help`、`#status`；管理员可选开启 `#cmd <命令>` 在服务端控制台执行命令，支持批量并回传结果。
 - **MCDR 命令**：`!!mcqq status`、`!!mcqq send <消息>`、`!!mcqq mcdr <MCDR命令>`、`!!mcqq reload`、`!!mcqq reconnect`。
 - **加入地域**：玩家加入时解析连接 IP 的地域，QQ 通知显示“来自：中国广东东莞”；本机/局域网显示“本机/局域网”，可配置关闭。
 - **服务器事件**：可选转发玩家成就/挑战/目标、命名生物死亡（带中文生物名）、玩家死亡（含 PvP，翻译成中文）到 QQ。
@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 直接下载 [dist/McQQBot-v0.2.10.mcdr](dist/McQQBot-v0.2.10.mcdr)（或从 Releases 获取）；
+1. 直接下载 [dist/McQQBot-v0.2.11.mcdr](dist/McQQBot-v0.2.11.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
@@ -116,7 +116,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 pip install "requests>=2.25" "websocket-client>=1.3"
 
 # 或让 MCDR 的 PIM 读取 .mcdr 内的 requirements.txt
-mcdreforged pim pipi plugins/McQQBot-v0.2.10.mcdr
+mcdreforged pim pipi plugins/McQQBot-v0.2.11.mcdr
 ```
 
 4. 重启 MCDR 或执行 `!!MCDR reload plugin mcqqbot`。
@@ -245,7 +245,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 | `prefix` | string | `#` | 命令前缀 |
 | `admins` | string[] | `[]` | 允许执行管理命令的成员 openid（成员可在 QQ 发 `#whoami` 查询） |
 | `allow_group_admins` | bool | `false` | 是否允许平台返回的群主/管理员（`member_role`）执行管理命令 |
-| `allow_mc_command` | bool | `false` | 是否允许 `#cmd` 远程执行服务器控制台命令（**危险，默认关闭**）；支持 `命令1 / 命令2` 批量，单次最多 20 条，结果回传 QQ |
+| `allow_mc_command` | bool | `false` | 是否允许 QQ `#cmd` 在服务端控制台执行命令（**危险，默认关闭**）；支持 `命令1 / 命令2` 批量，单次最多 20 条，结果回传 QQ。游戏内 `!!mcqq cmd` 不受此开关影响，但仍需 admin 3 |
 | `allow_mcdr_command` | bool | `false` | 是否允许 `#mcdr` 执行 MCDR 命令（**危险，默认关闭**，以 MCDR owner 权限运行） |
 | `reply_unknown` | bool | `true` | 未知命令是否回复提示 |
 | `help_text` | string | `""` | 追加到 `#help` 末尾的自定义说明 |
@@ -349,7 +349,7 @@ QQ 群发送 `#send 我来`，游戏内显示（带颜色与悬浮信息）：
 | `#help`                    | 回复命令帮助 |
 | `#status`                  | 回复机器人连接状态、队列、今日主动消息用量 |
 | `#whoami`                  | 回复发送者自己的 `member_openid` 与昵称 |
-| `#cmd <命令1> / <命令2>` | 管理员执行服务器控制台命令（需 `commands.allow_mc_command=true`），单次最多 20 条，执行结果回传 QQ，多条结果用 ` / ` 分隔 |
+| `#cmd <命令1> / <命令2>` | 管理员在服务端控制台执行命令（需 `commands.allow_mc_command=true`），单次最多 20 条 |
 | `#mcdr <MCDR命令>`           | 管理员执行 MCDR 命令（需 `commands.allow_mcdr_command=true`），如 `#mcdr MCDR status` |
 
 > 群消息里的 @ 会按事件 `mentions` 还原成 `@昵称`；拿不到昵称时显示 openid 尾部，`<@all>` 显示为 `@全体成员`。图片/语音/文件只会显示为 `[图片]`、`[语音]`、`[文件]`，不会真的传到游戏。
@@ -357,10 +357,12 @@ QQ 群发送 `#send 我来`，游戏内显示（带颜色与悬浮信息）：
 `#cmd` 批量示例（斜杠两侧要有空格）：
 
 ```text
-#cmd say 维护开始 / time set day / weather clear
+#cmd time set day / weather clear / !!pb
 ```
 
-每条命令可以带前导 `/`；`https://...`、`a/b` 这类内容不会被误拆。一次超过 20 条会整批拒绝。
+`#cmd` 在服务端控制台执行，按前缀分流：`!!` 开头的交给 MCDR 命令系统（如 `!!pb`），其余作为服务器控制台命令（如 `time set day`）。每条命令可以带前导 `/`；返回结果保留服务器原始换行；一次超过 20 条会整批拒绝。
+
+>`!!` 命令以 **MCDR owner 权限**执行；`#cmd` 只给可信管理员，避免通过它执行 `!!MCDR stop` 等 owner 命令。
 
 `#mcdr` 走 MCDR 命令系统（不是服务器控制台）：
 
@@ -370,7 +372,7 @@ QQ 群发送 `#send 我来`，游戏内显示（带颜色与悬浮信息）：
 ```
 
 - `!!` 前缀可写可不写，插件会自动补；
-- 以 **MCDR owner 权限**执行，命令的回复会转发回 QQ；
+- 以 **MCDR owner 权限**执行，命令的 source 回复和插件日志（如 PB 的备份列表）都会转发回 QQ；
 - 默认关闭，需 `commands.allow_mcdr_command=true`，且发送者必须在 `commands.admins` 里（或开启 `allow_group_admins`）；
 - `#mcdr MCDR stop` 这类命令会直接控制 MCDR，请只给可信管理员。
 
@@ -431,10 +433,19 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 | `!!mcqq` | 所有人 | 显示命令帮助 |
 | `!!mcqq status` | 所有人 | 连接状态、队列、发送统计、被动窗口与主动消息用量 |
 | `!!mcqq members` | 权限 3 | 查看已记录的 QQ 成员 `openid → 昵称` |
-| `!!mcqq mcdr <MCDR命令>` | 权限 3 | 以执行者自身权限运行 MCDR 命令，如 `!!mcqq mcdr MCDR status` |
+| `!!mcqq cmd <命令1> / <命令2>` | 权限 3 | 在服务端控制台执行命令，结果回到游戏 |
+| `!!mcqq mcdr <MCDR命令>` | 权限 3 | 以 owner 权限执行 MCDR 命令，如 `!!mcqq mcdr MCDR status` |
 | `!!mcqq send <消息>` | 权限 3 | 向所有配置群发送一条消息（受配额和限速） |
 | `!!mcqq reload` | 权限 3 | 重载配置并重启机器人 |
 | `!!mcqq reconnect` | 权限 3 | 主动断开并重连 QQ 网关 |
+
+`!!mcqq cmd` 与 QQ 的 `#cmd` 类似，在服务端控制台执行命令：
+
+```text
+!!mcqq cmd time set day / !!pb
+```
+
+结果会按行回到游戏内，不显示 `返回` 前缀；`!!` 命令同样按 owner 权限执行，命令入口需要 admin 3。
 
 `!!mcqq mcdr` 用于在游戏内/控制台执行 MCDR 命令，`!!` 前缀可省略：
 
@@ -443,12 +454,12 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 !!mcqq mcdr !!mcqq status
 ```
 
-它以**执行者自己的权限**运行，不会提权；例如 admin 执行 `!!mcqq mcdr MCDR stop` 仍会被 owner 权限校验拒绝。为避免递归，不能执行 `!!mcqq mcdr` 自身。QQ 侧的 `#mcdr` 是另一条路径，按管理员/owner 权限运行。
+它以 **owner 权限**执行，和 `!!mcqq cmd` 的 `!!` 分支一致；例如 admin 执行 `!!mcqq mcdr MCDR stop` 也会成功。source 回复和插件日志（如 PB）都会回到调用者。入口仍需要 admin 3，请只给可信管理员。为避免递归，不能执行 `!!mcqq mcdr` 自身。QQ 侧的 `#mcdr` 同样是 owner 权限。
 
 `status` 示例：
 
 ```text
-McQQBot v0.2.10 | QQ 网关：已连接
+McQQBot v0.2.11 | QQ 网关：已连接
 互通群：1 个 | 队列：0 | 已发送 42 / 失败 1 / 丢弃 0
 被动窗口：CDEFGH 剩 3 条
 主动消息（CDEFGH）：12/100
@@ -541,7 +552,7 @@ McQQBot v0.2.10 | QQ 网关：已连接
 - **输出注入防护**：QQ 消息进入游戏前会去掉控制字符、`§` 格式符，并把 @ 占位符还原成 `@昵称`（拿不到昵称时用 openid 尾部），再按长度截断；`tellraw` 由 `json.dumps` 生成，玩家输入无法突破 JSON 字符串。
 - **密钥不入库**：推荐用 `MCQQBOT_APPID` / `MCQQBOT_SECRET` 环境变量；`config.example.json` 不含真实凭据。
 - **IP 隐私**：开启 `geo.enabled` 后，玩家的公网 IP 会发给 `geo.api_url` 指定的第三方接口；介意时关闭该功能或换成自建接口。
-- **最小权限**：`!!mcqq status` 公开；`!!mcqq members/send/mcdr/reload/reconnect` 需要 MCDR 权限 3（admin）。`!!mcqq mcdr` 内部命令仍按执行者权限校验，不会提权。
+- **最小权限**：`!!mcqq status` 公开；`!!mcqq members/cmd/send/mcdr/reload/reconnect` 需要 MCDR 权限 3（admin）。其中 `!!mcqq cmd` 和 `!!mcqq mcdr` 的 `!!` 命令以 **owner 权限**执行，可以执行 `!!MCDR stop` 等 owner 命令，只给可信管理员。
 - **日志脱敏**：插件不会打印 AppSecret / access_token；`group_openid` 会出现在群相关的日志中，成员 openid 仅在管理员执行 `#cmd` 的审计日志里记录。
 
 ---
@@ -593,7 +604,7 @@ ruff check mcqqbot tests
 
 ```bash
 python -m mcdreforged pack -i . -o dist
-# 输出 dist/McQQBot-v0.2.10.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
+# 输出 dist/McQQBot-v0.2.11.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
 ```
 
 ### 协议实现要点（给二次开发者）

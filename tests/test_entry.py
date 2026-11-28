@@ -1,6 +1,7 @@
 import copy
 import inspect
 import logging
+import time
 
 from mcqqbot.config import AppConfig
 from mcqqbot.entry import COMMAND_PREFIX, McQQBotPlugin, on_load, on_unload
@@ -58,6 +59,7 @@ class FakeBridge:
         self.advancements = []
         self.entity_deaths = []
         self.player_deaths = []
+        self.console_commands = []
 
     def on_mc_chat(self, player, message):
         self.chats.append((player, message))
@@ -76,6 +78,13 @@ class FakeBridge:
 
     def notify_player_death(self, message):
         self.player_deaths.append(message)
+
+    def run_console_commands(self, argument, reply, log=None, direct=False):
+        self.console_commands.append(argument)
+        self.console_direct = direct
+        if log is not None:
+            log(argument)
+        reply(f'result of {argument}')
 
     def member_list(self):
         return list(self.members)
@@ -122,6 +131,16 @@ def valid_raw():
 
 def make_plugin(tmp_path, raw):
     return McQQBotPlugin(FakeServer(raw, tmp_path))
+
+
+def flush_async(plugin, seconds=0.05):
+    while plugin.server.scheduled:
+        callback = plugin.server.scheduled.pop(0)
+        callback()
+    time.sleep(seconds)
+    while plugin.server.scheduled:
+        callback = plugin.server.scheduled.pop(0)
+        callback()
 
 
 def test_load_valid_config(tmp_path):
@@ -275,17 +294,40 @@ def test_cmd_members_empty(tmp_path):
     assert '还没有记录' in source.replies[0]
 
 
+def test_cmd_cmd_executes_console_commands(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    source = FakeSource()
+    plugin._cmd_cmd(source, {'command': '!!pb / time set day'})
+    assert plugin.bridge.console_commands == ['!!pb / time set day']
+    assert plugin.bridge.console_direct is True
+    plugin.server.scheduled[-1]()
+    assert source.replies == ['result of !!pb / time set day']
+
+
+def test_cmd_cmd_requires_admin(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    source = FakeSource(permission=2)
+    plugin._cmd_cmd(source, {'command': '!!pb'})
+    assert '权限不足' in source.replies[0]
+
+
 def test_cmd_mcdr_executes_with_source(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
+    plugin._mcdr_log_quiet_seconds = 0.01
     source = FakeSource()
     plugin._cmd_mcdr(source, {'command': 'MCDR status'})
+    flush_async(plugin)
     assert source.replies == ['executed !!MCDR status']
 
 
 def test_cmd_mcdr_keeps_existing_prefix(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
+    plugin._mcdr_log_quiet_seconds = 0.01
     source = FakeSource()
     plugin._cmd_mcdr(source, {'command': '!!mcqq status'})
+    flush_async(plugin)
     assert source.replies == ['executed !!mcqq status']
 
 
@@ -305,7 +347,9 @@ def test_cmd_mcdr_requires_admin(tmp_path):
     assert '权限不足' in source.replies[0]
 
     admin = FakeSource(permission=3)
+    plugin._mcdr_log_quiet_seconds = 0.01
     plugin._cmd_mcdr(admin, {'command': 'MCDR status'})
+    flush_async(plugin)
     assert admin.replies == ['executed !!MCDR status']
 
 
@@ -380,11 +424,23 @@ def test_player_death_is_forwarded_when_enabled(tmp_path):
 
 def test_execute_mcdr_command_collects_output(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
+    plugin._mcdr_log_quiet_seconds = 0.01
     outputs = []
     plugin._execute_mcdr_command('!!MCDR status', outputs.append)
     assert len(plugin.server.scheduled) == 1
-    plugin.server.scheduled[0]()
+    flush_async(plugin)
     assert outputs == ['executed !!MCDR status']
+
+
+def test_execute_mcdr_command_captures_plugin_logs(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin._mcdr_log_quiet_seconds = 0.01
+    outputs = []
+    plugin._execute_mcdr_command('!!pb list', outputs.append)
+    plugin.server.scheduled.pop(0)()
+    logging.getLogger('PB@test').warning('[PB] 备份列表')
+    time.sleep(0.05)
+    assert outputs == ['executed !!pb list\n[PB] 备份列表']
 
 
 def test_on_info_ignores_console_input(tmp_path):
