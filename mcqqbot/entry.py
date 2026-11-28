@@ -242,14 +242,26 @@ class McQQBotPlugin:
             self.logger.exception('调度服务器任务失败')
 
     def _mc_sink(self, command: str) -> None:
-        self._run_on_executor(lambda: self.server.execute(command))
+        def run() -> None:
+            if not self.server.is_server_running():
+                self.logger.debug('服务器未运行，丢弃发往游戏的消息：%s', command)
+                return
+            try:
+                self.server.execute(command)
+            except Exception:
+                self.logger.exception('向服务器发送消息失败')
+
+        self._run_on_executor(run)
 
     def _command_sink(self, command: str) -> None:
         def run() -> None:
             if not self.server.is_server_running():
                 self.logger.warning('服务器未运行，忽略来自 QQ 的命令：%s', command)
                 return
-            self.server.execute(command)
+            try:
+                self.server.execute(command)
+            except Exception:
+                self.logger.exception('执行来自 QQ 的服务器命令失败')
 
         self._run_on_executor(run)
 

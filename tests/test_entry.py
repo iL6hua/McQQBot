@@ -188,6 +188,14 @@ def test_mc_sink_runs_directly_on_executor(tmp_path):
     assert plugin.server.scheduled == []
 
 
+def test_mc_sink_skips_when_server_not_running(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.server.server_running = False
+    plugin.server.on_executor = True
+    plugin._mc_sink('tellraw @a {}')
+    assert plugin.server.executed == []
+
+
 def test_command_sink_skips_when_server_not_running(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
     plugin.server.server_running = False

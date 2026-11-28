@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 直接下载 [dist/McQQBot-v0.2.8.mcdr](dist/McQQBot-v0.2.8.mcdr)（或从 Releases 获取）；
+1. 直接下载 [dist/McQQBot-v0.2.9.mcdr](dist/McQQBot-v0.2.9.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
@@ -116,7 +116,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 pip install "requests>=2.25" "websocket-client>=1.3"
 
 # 或让 MCDR 的 PIM 读取 .mcdr 内的 requirements.txt
-mcdreforged pim pipi plugins/McQQBot-v0.2.8.mcdr
+mcdreforged pim pipi plugins/McQQBot-v0.2.9.mcdr
 ```
 
 4. 重启 MCDR 或执行 `!!MCDR reload plugin mcqqbot`。
@@ -448,7 +448,7 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 `status` 示例：
 
 ```text
-McQQBot v0.2.8 | QQ 网关：已连接
+McQQBot v0.2.9 | QQ 网关：已连接
 互通群：1 个 | 队列：0 | 已发送 42 / 失败 1 / 丢弃 0
 被动窗口：CDEFGH 剩 3 条
 主动消息（CDEFGH）：12/100
@@ -593,7 +593,7 @@ ruff check mcqqbot tests
 
 ```bash
 python -m mcdreforged pack -i . -o dist
-# 输出 dist/McQQBot-v0.2.8.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
+# 输出 dist/McQQBot-v0.2.9.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
 ```
 
 ### 协议实现要点（给二次开发者）
