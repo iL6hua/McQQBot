@@ -1,6 +1,6 @@
 {
   "id": "mcqqbot",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "name": "McQQBot",
   "description": {
     "zh_cn": "Minecraft 与 QQ 群消息互通，使用 QQ 官方机器人（群聊）接口",

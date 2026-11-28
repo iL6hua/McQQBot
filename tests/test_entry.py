@@ -290,11 +290,15 @@ def test_cmd_mcdr_rejects_recursion_and_empty(tmp_path):
     assert '用法' in source.replies[1]
 
 
-def test_cmd_mcdr_requires_user_permission(tmp_path):
+def test_cmd_mcdr_requires_admin(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
-    source = FakeSource(permission=0)
+    source = FakeSource(permission=2)
     plugin._cmd_mcdr(source, {'command': 'MCDR status'})
     assert '权限不足' in source.replies[0]
+
+    admin = FakeSource(permission=3)
+    plugin._cmd_mcdr(admin, {'command': 'MCDR status'})
+    assert admin.replies == ['executed !!MCDR status']
 
 
 def test_player_join_without_geo(tmp_path):

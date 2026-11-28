@@ -436,28 +436,28 @@ class McQQBotPlugin:
             .then(Literal('status').runs(self._cmd_status))
             .then(
                 Literal('send')
-                .requires(lambda source: source.has_permission(2))
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .then(GreedyText('text').runs(self._cmd_send))
             )
             .then(
                 Literal('members')
-                .requires(lambda source: source.has_permission(2))
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .runs(self._cmd_members)
             )
             .then(
                 Literal('mcdr')
-                .requires(lambda source: source.has_permission(PermissionLevel.USER))
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .runs(self._cmd_mcdr)
                 .then(GreedyText('command').runs(self._cmd_mcdr))
             )
             .then(
                 Literal('reload')
-                .requires(lambda source: source.has_permission(2))
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .runs(self._cmd_reload)
             )
             .then(
                 Literal('reconnect')
-                .requires(lambda source: source.has_permission(2))
+                .requires(lambda source: source.has_permission(PermissionLevel.ADMIN))
                 .runs(self._cmd_reconnect)
             )
         )
@@ -471,11 +471,11 @@ class McQQBotPlugin:
         source.reply(
             f'McQQBot v{__version__}\n'
             f'{COMMAND_PREFIX} status 查看状态\n'
-            f'{COMMAND_PREFIX} members 查看已记录的 QQ 成员 openid（权限 2）\n'
-            f'{COMMAND_PREFIX} send <消息> 向 QQ 群发送消息（权限 2）\n'
-            f'{COMMAND_PREFIX} mcdr <MCDR命令> 以当前权限执行 MCDR 命令\n'
-            f'{COMMAND_PREFIX} reload 重载配置并重启机器人（权限 2）\n'
-            f'{COMMAND_PREFIX} reconnect 重连 QQ 网关（权限 2）'
+            f'{COMMAND_PREFIX} members 查看已记录的 QQ 成员 openid（权限 3）\n'
+            f'{COMMAND_PREFIX} send <消息> 向 QQ 群发送消息（权限 3）\n'
+            f'{COMMAND_PREFIX} mcdr <MCDR命令> 以当前权限执行 MCDR 命令（权限 3）\n'
+            f'{COMMAND_PREFIX} reload 重载配置并重启机器人（权限 3）\n'
+            f'{COMMAND_PREFIX} reconnect 重连 QQ 网关（权限 3）'
         )
 
     def _cmd_status(self, source: CommandSource) -> None:
@@ -496,8 +496,8 @@ class McQQBotPlugin:
         source.reply('\n'.join(lines))
 
     def _cmd_mcdr(self, source: CommandSource, context: dict) -> None:
-        if not source.has_permission(PermissionLevel.USER):
-            source.reply(f'权限不足：至少需要 user 权限才能使用 {COMMAND_PREFIX} mcdr')
+        if not source.has_permission(PermissionLevel.ADMIN):
+            source.reply(f'权限不足：至少需要 admin 权限才能使用 {COMMAND_PREFIX} mcdr')
             return
         command = str(context.get('command') or '').strip()
         if not command:

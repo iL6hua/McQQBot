@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.2.7 (2026-11-28)
+
+- 权限收紧：`!!mcqq members/send/mcdr/reload/reconnect` 统一要求 MCDR
+  权限 3（admin）；`!!mcqq` 与 `!!mcqq status` 保持公开。
+- `!!mcqq mcdr` 仍以执行者自身权限运行，不会提权。
+
 ## 0.2.6 (2026-11-28)
 
 - 新增游戏内/控制台命令 `!!mcqq mcdr <MCDR命令>`：以执行者自身权限运行
