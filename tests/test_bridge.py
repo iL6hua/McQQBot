@@ -148,7 +148,7 @@ def test_queue_overflow_drops_oldest():
 
 def test_qq_message_relays_to_mc():
     bridge, _, mc, _, _ = make_bridge()
-    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('你好'))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#send 你好'))
     assert len(mc) == 1
     assert mc[0].startswith('tellraw @a ')
     payload = json.loads(mc[0][len('tellraw @a '):])
@@ -158,22 +158,100 @@ def test_qq_message_relays_to_mc():
     assert '你好' in combined
 
 
+def test_plain_at_message_no_longer_relays():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('你好'))
+    assert mc == []
+    assert '#send' in bridge._queue.get_nowait().content
+
+
+def test_plain_full_message_relays():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_MESSAGE_CREATE', qq_event('你好'))
+    assert len(mc) == 1
+    assert '你好' in mc[0]
+
+
+def test_at_message_command_is_executed():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('@小明 #help'))
+    assert mc == []
+    assert '#help' in bridge._queue.get_nowait().content
+
+
+def test_at_message_command_without_space():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('@小明#help'))
+    assert mc == []
+    assert '#help' in bridge._queue.get_nowait().content
+
+
+def test_full_message_at_bot_command():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.set_bot_identity('BOT', '机器人')
+    event = qq_event('<@!BOT>#help')
+    event['mentions'] = [{'member_openid': 'BOT', 'member_nickname': '机器人'}]
+    bridge.on_qq_event('GROUP_MESSAGE_CREATE', event)
+    assert mc == []
+    assert '#help' in bridge._queue.get_nowait().content
+
+
+def test_full_message_at_other_user_with_known_command_executes():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.set_bot_identity('BOT', '机器人')
+    event = qq_event('<@!OTHER>#help')
+    event['mentions'] = [{'member_openid': 'OTHER', 'member_nickname': '小明'}]
+    bridge.on_qq_event('GROUP_MESSAGE_CREATE', event)
+    assert mc == []
+    assert '#help' in bridge._queue.get_nowait().content
+
+
+def test_at_message_send_command_is_executed():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('@小明 #send hi'))
+    assert len(mc) == 1
+    assert 'hi' in mc[0]
+
+
+def test_at_message_command_with_mention_info():
+    bridge, _, mc, _, _ = make_bridge()
+    event = qq_event('<@!BOT> #help')
+    event['mentions'] = [{'member_openid': 'BOT', 'member_nickname': '机器人'}]
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', event)
+    assert mc == []
+    assert '#help' in bridge._queue.get_nowait().content
+
+
+def test_send_command_without_text_shows_usage():
+    bridge, _, mc, _, _ = make_bridge()
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#send'))
+    assert mc == []
+    assert '#send' in bridge._queue.get_nowait().content
+
+
+def test_send_command_respects_qq_to_mc_disabled():
+    bridge, _, mc, _, _ = make_bridge(make_config(bridge__qq_to_mc=False))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#send hi'))
+    assert mc == []
+    assert '已关闭' in bridge._queue.get_nowait().content
+
+
 def test_qq_alias_overrides_nickname():
     bridge, _, mc, _, _ = make_bridge(make_config(bridge__member_aliases={'MEMBER': '史蒂夫'}))
-    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('hi'))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#send hi'))
     assert '史蒂夫' in mc[0]
 
 
 def test_member_name_is_sanitized():
     bridge, _, mc, _, _ = make_bridge()
-    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('hi', member_name='§c小明\n'))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#send hi', member_name='§c小明\n'))
     assert '§c' not in mc[0]
     assert '小明' in mc[0]
 
 
 def test_qq_mention_is_rendered_with_nickname():
     bridge, _, mc, _, _ = make_bridge()
-    event = qq_event('<@!M2> 你好')
+    event = qq_event('#send <@!M2> 你好')
     event['mentions'] = [{'member_openid': 'M2', 'member_nickname': '小明'}]
     bridge.on_qq_event('GROUP_MESSAGE_CREATE', event)
     assert '@小明' in mc[0]
@@ -182,7 +260,7 @@ def test_qq_mention_is_rendered_with_nickname():
 
 def test_qq_mention_all_is_rendered():
     bridge, _, mc, _, _ = make_bridge()
-    event = qq_event('<@all> 集合')
+    event = qq_event('#send <@all> 集合')
     event['mentions'] = [{'id': 'all', 'scope': 'all'}]
     bridge.on_qq_event('GROUP_MESSAGE_CREATE', event)
     assert '@全体成员' in mc[0]
@@ -191,14 +269,14 @@ def test_qq_mention_all_is_rendered():
 
 def test_qq_mention_without_info_falls_back_to_openid_tail():
     bridge, _, mc, _, _ = make_bridge()
-    bridge.on_qq_event('GROUP_MESSAGE_CREATE', qq_event('<@ABCDEFGH> hi'))
+    bridge.on_qq_event('GROUP_MESSAGE_CREATE', qq_event('#send <@ABCDEFGH> hi'))
     assert '@CDEFGH' in mc[0]
     assert 'hi' in mc[0]
 
 
 def test_qq_mention_uses_member_alias():
     bridge, _, mc, _, _ = make_bridge(make_config(bridge__member_aliases={'M2': 'Steve'}))
-    event = qq_event('<@M2> 你好')
+    event = qq_event('#send <@M2> 你好')
     event['mentions'] = [{'member_openid': 'M2', 'member_nickname': '小明'}]
     bridge.on_qq_event('GROUP_MESSAGE_CREATE', event)
     assert '@Steve' in mc[0]
@@ -237,7 +315,7 @@ def test_unknown_group_is_ignored():
 
 def test_duplicate_message_is_ignored():
     bridge, _, mc, _, _ = make_bridge()
-    event = qq_event()
+    event = qq_event('#send hi')
     bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', event)
     bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', event)
     assert len(mc) == 1
@@ -277,7 +355,7 @@ def test_bot_command_is_not_executed():
 
 def test_attachment_label():
     bridge, _, mc, _, _ = make_bridge()
-    event = qq_event('', attachments=[{'content_type': 'image/jpeg', 'url': 'https://x'}])
+    event = qq_event('#send', attachments=[{'content_type': 'image/jpeg', 'url': 'https://x'}])
     bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', event)
     assert '[图片]' in mc[0]
 

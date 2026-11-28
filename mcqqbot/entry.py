@@ -311,7 +311,11 @@ class McQQBotPlugin:
 
     def _on_ready(self, data: dict) -> None:
         user = data.get('user') or {}
-        self.logger.info('QQ 网关连接就绪：%s', user.get('username') or user.get('id') or '未知')
+        openid = str(user.get('id') or user.get('openid') or '').strip()
+        name = str(user.get('username') or user.get('nickname') or '').strip()
+        if self.bridge is not None:
+            self.bridge.set_bot_identity(openid, name)
+        self.logger.info('QQ 网关连接就绪：%s', name or openid or '未知')
 
     def on_user_info(self, info: Info) -> None:
         bridge = self.bridge

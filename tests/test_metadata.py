@@ -12,7 +12,7 @@ def test_plugin_metadata_is_valid():
         strict=True,
     )
     assert model.id == 'mcqqbot'
-    assert model.version == '0.2.7'
+    assert model.version == '0.2.8'
     assert model.entrypoint == 'mcqqbot.entry'
     assert model.license == 'GPL-3.0-only'
     assert 'mcdreforged' in model.dependencies

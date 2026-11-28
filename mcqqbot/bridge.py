@@ -37,6 +37,14 @@ _MERGE_BATCH_LIMIT = 50
 _COMMAND_MAX_LENGTH = 256
 _MAX_BATCH_COMMANDS = 20
 _COMMAND_BATCH_SEPARATOR = re.compile(r'\s+/\s+')
+_KNOWN_COMMAND_NAMES = frozenset({
+    'help', '?', '帮助',
+    'status', '状态',
+    'whoami', 'id', '我的openid', '我的id',
+    'send', '发送',
+    'cmd', 'command', '命令',
+    'mcdr', 'mcdr命令',
+})
 
 
 class GroupSender(Protocol):
@@ -90,6 +98,8 @@ class Bridge:
         self._command_sink = command_sink
         self._mcdr_command_sink = mcdr_command_sink
         self._status_provider = status_provider
+        self._bot_openid = ''
+        self._bot_name = ''
         self.logger = logger or logging.getLogger('mcqqbot.bridge')
         self._state = state or StateStore(logger=self.logger)
         self._clock = clock
@@ -225,6 +235,11 @@ class Bridge:
 
     # ------------------------------------------------------------ QQ → 游戏
 
+    def set_bot_identity(self, openid: str, name: str = '') -> None:
+        """记录机器人自身身份，用于全量模式下识别 @机器人。"""
+        self._bot_openid = str(openid or '').strip()
+        self._bot_name = normalize(str(name or '').strip(), max_length=32, allow_newlines=False)
+
     def on_qq_event(self, event_type: str, data: Dict[str, Any]) -> None:
         """网关事件入口，兼容 @ 消息与「接收全量消息」两种模式。"""
         if event_type == 'GROUP_ADD_ROBOT':
@@ -262,15 +277,76 @@ class Bridge:
         text = self._message_text(message)
         if not text:
             return
-        if self._looks_like_command(text):
+        command_text = self._strip_at_mention(
+            message, text, is_at=event_type == 'GROUP_AT_MESSAGE_CREATE'
+        )
+        if self._looks_like_command(command_text):
             if message.is_bot:
-                self.logger.debug('忽略机器人发来的命令 %s', message.id)
-                return
-            self._handle_command(message, text)
+                name = self._command_name(command_text)
+                if name not in ('send', '发送'):
+                    self.logger.debug('忽略机器人发来的非发送命令 %s', message.id)
+                    return
+            self._handle_command(message, command_text)
             return
         if not self.config.bridge.qq_to_mc:
             return
+        if event_type == 'GROUP_AT_MESSAGE_CREATE':
+            if not message.is_bot:
+                self._reply(
+                    message,
+                    f'请使用 {self.config.commands.prefix}send <消息> 发送到游戏；@机器人 不再自动转发。',
+                )
+            return
         self._relay_to_mc(message, text)
+
+    def _strip_at_mention(self, message: GroupMessage, text: str, *, is_at: bool = False) -> str:
+        """去掉 @机器人，让 ``@机器人#help`` / ``@机器人 #help`` 都能识别命令。
+
+        群 @ 事件（``is_at=True``）一定是在对机器人说话，可以直接去掉开头
+        的 mention；全量消息只有确认 mention 是机器人自己时才去掉，避免把
+        用户之间的 ``@某人 #help`` 误当命令。
+        """
+        prefix = self.config.commands.prefix
+        if not prefix or not text.startswith('@'):
+            return text
+
+        names = message.mention_names(self.config.bridge.member_aliases)
+        for mention in message.mentions:
+            if mention.is_all or not mention.openid:
+                continue
+            if not is_at and self._bot_openid and mention.openid != self._bot_openid:
+                continue
+            label = names.get(mention.openid) or mention.name
+            if label and text.startswith('@' + label):
+                rest = text[len('@' + label):].lstrip()
+                if rest.startswith(prefix):
+                    return rest
+
+        if not is_at and self._bot_name and text.startswith('@' + self._bot_name):
+            rest = text[len('@' + self._bot_name):].lstrip()
+            if rest.startswith(prefix):
+                return rest
+
+        if not is_at:
+            # 全量模式下有时拿不到机器人自身 openid/昵称；此时若开头是
+            # @某人 + 已知命令，也按命令处理，保证 @机器人#whoami 可用。
+            index = text.find(prefix, 1)
+            if index > 0 and self._command_name(text[index:]) in _KNOWN_COMMAND_NAMES:
+                return text[index:]
+            return text
+
+        head, separator, rest = text.partition(' ')
+        if separator and rest.lstrip().startswith(prefix):
+            return rest.lstrip()
+
+        # 没有空格：@机器人#help；只接受开头的单一 mention，避免把
+        # “@某人 说 #标签”误识别成命令。
+        index = text.find(prefix, 1)
+        if index > 0:
+            mention = text[1:index]
+            if mention and not any(char.isspace() for char in mention):
+                return text[index:]
+        return text
 
     def _open_window(self, message: GroupMessage) -> None:
         qq = self.config.qq
@@ -350,6 +426,10 @@ class Bridge:
             return True
         return commands.allow_group_admins and message.is_from_admin
 
+    def _command_name(self, text: str) -> str:
+        body = text[len(self.config.commands.prefix):].strip()
+        return body.partition(' ')[0].lower() if body else ''
+
     def _handle_command(self, message: GroupMessage, text: str) -> None:
         commands = self.config.commands
         body = text[len(commands.prefix):].strip()
@@ -369,12 +449,23 @@ class Bridge:
                 message,
                 f'你的 openid：{message.member_openid or "未知"}\n昵称：{self._member_name(message)}',
             )
+        elif name in ('send', '发送'):
+            self._handle_send(message, argument)
         elif name in ('cmd', 'command', '命令'):
             self._handle_mc_command(message, argument)
         elif name in ('mcdr', 'mcdr命令'):
             self._handle_mcdr_command(message, argument)
         elif commands.reply_unknown:
             self._reply(message, f'未知命令：{name}。发送 {commands.prefix}help 查看帮助')
+
+    def _handle_send(self, message: GroupMessage, argument: str) -> None:
+        if not self.config.bridge.qq_to_mc:
+            self._reply(message, 'QQ → 游戏转发已关闭（bridge.qq_to_mc=false）')
+            return
+        if not argument:
+            self._reply(message, f'用法：{self.config.commands.prefix}send <消息>')
+            return
+        self._relay_to_mc(message, argument)
 
     def _handle_mc_command(self, message: GroupMessage, argument: str) -> None:
         commands = self.config.commands
@@ -478,7 +569,7 @@ class Bridge:
             f'{prefix}help 显示本帮助',
             f'{prefix}status 查看互通状态',
             f'{prefix}whoami 查看自己的 openid',
-            '直接 @机器人 发言（或群开启全量消息后直接发言）即可转发到服务器',
+            f'{prefix}send <消息> 发送到游戏（全量消息模式会自动转发）',
         ]
         if commands.allow_mc_command:
             lines.append(f'{prefix}cmd <命令1> / <命令2> ... 以控制台身份执行（仅管理员，最多 {_MAX_BATCH_COMMANDS} 条）')
