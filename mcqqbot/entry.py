@@ -36,6 +36,7 @@ from .text import shorten_openid
 
 PLUGIN_ID = 'mcqqbot'
 COMMAND_PREFIX = '!!mcqq'
+_MCDR_COMMAND_MAX_LENGTH = 256
 
 _plugin: Optional['McQQBotPlugin'] = None
 
@@ -444,6 +445,12 @@ class McQQBotPlugin:
                 .runs(self._cmd_members)
             )
             .then(
+                Literal('mcdr')
+                .requires(lambda source: source.has_permission(PermissionLevel.USER))
+                .runs(self._cmd_mcdr)
+                .then(GreedyText('command').runs(self._cmd_mcdr))
+            )
+            .then(
                 Literal('reload')
                 .requires(lambda source: source.has_permission(2))
                 .runs(self._cmd_reload)
@@ -457,7 +464,7 @@ class McQQBotPlugin:
         self.server.register_command(tree)
         self.server.register_help_message(
             COMMAND_PREFIX,
-            'QQ 群互通管理：status / members / send <消息> / reload / reconnect',
+            'QQ 群互通管理：status / members / send <消息> / mcdr <MCDR命令> / reload / reconnect',
         )
 
     def _cmd_help(self, source: CommandSource) -> None:
@@ -466,6 +473,7 @@ class McQQBotPlugin:
             f'{COMMAND_PREFIX} status 查看状态\n'
             f'{COMMAND_PREFIX} members 查看已记录的 QQ 成员 openid（权限 2）\n'
             f'{COMMAND_PREFIX} send <消息> 向 QQ 群发送消息（权限 2）\n'
+            f'{COMMAND_PREFIX} mcdr <MCDR命令> 以当前权限执行 MCDR 命令\n'
             f'{COMMAND_PREFIX} reload 重载配置并重启机器人（权限 2）\n'
             f'{COMMAND_PREFIX} reconnect 重连 QQ 网关（权限 2）'
         )
@@ -486,6 +494,28 @@ class McQQBotPlugin:
         if len(members) > 50:
             lines.append(f'……共 {len(members)} 人，仅显示最近 50 个')
         source.reply('\n'.join(lines))
+
+    def _cmd_mcdr(self, source: CommandSource, context: dict) -> None:
+        if not source.has_permission(PermissionLevel.USER):
+            source.reply(f'权限不足：至少需要 user 权限才能使用 {COMMAND_PREFIX} mcdr')
+            return
+        command = str(context.get('command') or '').strip()
+        if not command:
+            source.reply(f'用法：{COMMAND_PREFIX} mcdr <MCDR命令>')
+            return
+        if not command.startswith('!!'):
+            command = '!!' + command
+        if len(command) > _MCDR_COMMAND_MAX_LENGTH or '\n' in command or '\r' in command:
+            source.reply('命令过长或包含换行，已拒绝')
+            return
+        if ' '.join(command.split()).lower().startswith('!!mcqq mcdr'):
+            source.reply(f'不能通过 {COMMAND_PREFIX} mcdr 递归执行自身')
+            return
+        try:
+            self.server.execute_command(command, source)
+        except Exception as exc:
+            self.logger.exception('游戏内执行 MCDR 命令失败：%s', command)
+            source.reply(f'执行 MCDR 命令失败：{exc}')
 
     def _cmd_send(self, source: CommandSource, context: dict) -> None:
         if self.bridge is None:

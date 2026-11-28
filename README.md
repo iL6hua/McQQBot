@@ -18,7 +18,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 - **游戏 → QQ**：玩家聊天按模板转发到配置的 QQ 群；可过滤前缀/正则、自动替换链接、多条合并。
 - **QQ → 游戏**：群成员 @机器人（或群主开启「接收全量消息」后直接发言）即可把消息以 `[QQ] <昵称> 内容` 的形式发到游戏内，带悬浮信息（群、发送者 openid、时间）。
 - **群内命令**：`#help`、`#status`；管理员可选开启 `#cmd <命令>` 执行服务器控制台命令（支持 `命令1 / 命令2` 批量），以及 `#mcdr <命令>` 执行 MCDR 命令。
-- **MCDR 命令**：`!!mcqq status`、`!!mcqq send <消息>`、`!!mcqq reload`、`!!mcqq reconnect`。
+- **MCDR 命令**：`!!mcqq status`、`!!mcqq send <消息>`、`!!mcqq mcdr <MCDR命令>`、`!!mcqq reload`、`!!mcqq reconnect`。
 - **加入地域**：玩家加入时解析连接 IP 的地域，QQ 通知显示“来自：中国广东东莞”；本机/局域网显示“本机/局域网”，可配置关闭。
 - **服务器事件**：可选转发玩家成就/挑战/目标、命名生物死亡（带中文生物名）、玩家死亡（含 PvP，翻译成中文）到 QQ。
 - **可靠性**：
@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 直接下载 [dist/McQQBot-v0.2.5.mcdr](dist/McQQBot-v0.2.5.mcdr)（或从 Releases 获取）；
+1. 直接下载 [dist/McQQBot-v0.2.6.mcdr](dist/McQQBot-v0.2.6.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
@@ -116,7 +116,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 pip install "requests>=2.25" "websocket-client>=1.3"
 
 # 或让 MCDR 的 PIM 读取 .mcdr 内的 requirements.txt
-mcdreforged pim pipi plugins/McQQBot-v0.2.5.mcdr
+mcdreforged pim pipi plugins/McQQBot-v0.2.6.mcdr
 ```
 
 4. 重启 MCDR 或执行 `!!MCDR reload plugin mcqqbot`。
@@ -431,14 +431,24 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 | `!!mcqq` | 所有人 | 显示命令帮助 |
 | `!!mcqq status` | 所有人 | 连接状态、队列、发送统计、被动窗口与主动消息用量 |
 | `!!mcqq members` | 权限 2 | 查看已记录的 QQ 成员 `openid → 昵称` |
+| `!!mcqq mcdr <MCDR命令>` | 权限 1 | 以执行者自身权限运行 MCDR 命令，如 `!!mcqq mcdr MCDR status` |
 | `!!mcqq send <消息>` | 权限 2 | 向所有配置群发送一条消息（受配额和限速） |
 | `!!mcqq reload` | 权限 2 | 重载配置并重启机器人 |
 | `!!mcqq reconnect` | 权限 2 | 主动断开并重连 QQ 网关 |
 
+`!!mcqq mcdr` 用于在游戏内/控制台执行 MCDR 命令，`!!` 前缀可省略：
+
+```text
+!!mcqq mcdr MCDR status
+!!mcqq mcdr !!mcqq status
+```
+
+它以**执行者自己的权限**运行，不会提权；例如普通玩家执行 `!!mcqq mcdr MCDR stop` 仍会被 MCDR 拒绝。为避免递归，不能执行 `!!mcqq mcdr` 自身。QQ 侧的 `#mcdr` 是另一条路径，按管理员/owner 权限运行。
+
 `status` 示例：
 
 ```text
-McQQBot v0.2.5 | QQ 网关：已连接
+McQQBot v0.2.6 | QQ 网关：已连接
 互通群：1 个 | 队列：0 | 已发送 42 / 失败 1 / 丢弃 0
 被动窗口：CDEFGH 剩 3 条
 主动消息（CDEFGH）：12/100
@@ -531,7 +541,7 @@ McQQBot v0.2.5 | QQ 网关：已连接
 - **输出注入防护**：QQ 消息进入游戏前会去掉控制字符、`§` 格式符，并把 @ 占位符还原成 `@昵称`（拿不到昵称时用 openid 尾部），再按长度截断；`tellraw` 由 `json.dumps` 生成，玩家输入无法突破 JSON 字符串。
 - **密钥不入库**：推荐用 `MCQQBOT_APPID` / `MCQQBOT_SECRET` 环境变量；`config.example.json` 不含真实凭据。
 - **IP 隐私**：开启 `geo.enabled` 后，玩家的公网 IP 会发给 `geo.api_url` 指定的第三方接口；介意时关闭该功能或换成自建接口。
-- **最小权限**：`!!mcqq reload/reconnect/send` 需要 MCDR 权限 2；普通玩家只能看 `status`。
+- **最小权限**：`!!mcqq reload/reconnect/send` 需要 MCDR 权限 2；普通玩家只能看 `status`。`!!mcqq mcdr` 需要权限 1，但内部命令仍按执行者权限校验，不会提权。
 - **日志脱敏**：插件不会打印 AppSecret / access_token；`group_openid` 会出现在群相关的日志中，成员 openid 仅在管理员执行 `#cmd` 的审计日志里记录。
 
 ---
@@ -583,7 +593,7 @@ ruff check mcqqbot tests
 
 ```bash
 python -m mcdreforged pack -i . -o dist
-# 输出 dist/McQQBot-v0.2.5.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
+# 输出 dist/McQQBot-v0.2.6.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
 ```
 
 ### 协议实现要点（给二次开发者）

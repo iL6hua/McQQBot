@@ -101,11 +101,15 @@ class FakeResolver:
 
 
 class FakeSource:
-    def __init__(self):
+    def __init__(self, permission=4):
         self.replies = []
+        self.permission = permission
 
     def reply(self, text):
         self.replies.append(text)
+
+    def has_permission(self, level):
+        return self.permission >= level
 
 
 def valid_raw():
@@ -261,6 +265,36 @@ def test_cmd_members_empty(tmp_path):
     source = FakeSource()
     plugin._cmd_members(source)
     assert '还没有记录' in source.replies[0]
+
+
+def test_cmd_mcdr_executes_with_source(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    source = FakeSource()
+    plugin._cmd_mcdr(source, {'command': 'MCDR status'})
+    assert source.replies == ['executed !!MCDR status']
+
+
+def test_cmd_mcdr_keeps_existing_prefix(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    source = FakeSource()
+    plugin._cmd_mcdr(source, {'command': '!!mcqq status'})
+    assert source.replies == ['executed !!mcqq status']
+
+
+def test_cmd_mcdr_rejects_recursion_and_empty(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    source = FakeSource()
+    plugin._cmd_mcdr(source, {'command': 'mcqq mcdr MCDR status'})
+    assert '递归' in source.replies[0]
+    plugin._cmd_mcdr(source, {})
+    assert '用法' in source.replies[1]
+
+
+def test_cmd_mcdr_requires_user_permission(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    source = FakeSource(permission=0)
+    plugin._cmd_mcdr(source, {'command': 'MCDR status'})
+    assert '权限不足' in source.replies[0]
 
 
 def test_player_join_without_geo(tmp_path):
