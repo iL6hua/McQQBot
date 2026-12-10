@@ -133,6 +133,8 @@ class CommandsConfig:
     allow_mc_command: bool = False
     #: 是否允许管理员通过 QQ 执行 MCDR 命令（危险，默认关闭）
     allow_mcdr_command: bool = False
+    #: 服务器命令执行方式：auto（RCON 优先，失败回退 stdin）/ rcon / stdin
+    server_executor: str = 'auto'
     #: 未知命令是否回复提示
     reply_unknown: bool = True
     #: 帮助文本，空字符串则使用内置帮助
@@ -275,6 +277,8 @@ class AppConfig:
             group.strip() for group in qq.group_openids
         ):
             warnings.append('已允许 QQ 执行 MC 命令，但没有配置任何群，命令不会生效')
+        if commands.server_executor not in ('auto', 'rcon', 'stdin'):
+            errors.append('commands.server_executor 只能是 auto / rcon / stdin')
         if commands.allow_mcdr_command and not commands.admins and not commands.allow_group_admins:
             warnings.append('已允许 #mcdr，但没有配置 admins 且未开启 allow_group_admins，命令不会生效')
 

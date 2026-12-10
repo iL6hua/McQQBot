@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
 from .config import AppConfig
 from .minecraft import normalize_message, qq_chat_component, tellraw
@@ -89,6 +89,7 @@ class _CommandCapture:
     groups: List[List[str]]
     server_lines: List[str]
     errors: List[str]
+    stdin_indices: List[int]
     pending_mcdr: int = 0
     has_server_commands: bool = False
     direct: bool = False
@@ -104,6 +105,7 @@ class Bridge:
         mc_sink: Callable[[str], None],
         command_sink: Optional[Callable[[str], None]] = None,
         mcdr_command_sink: Optional[Callable[[str, Callable[[str], None]], None]] = None,
+        rcon_sink: Optional[Callable[[str], Tuple[bool, str]]] = None,
         logger: Optional[logging.Logger] = None,
         state: Optional[StateStore] = None,
         clock: Callable[[], float] = time.time,
@@ -115,6 +117,7 @@ class Bridge:
         self._mc_sink = mc_sink
         self._command_sink = command_sink
         self._mcdr_command_sink = mcdr_command_sink
+        self._rcon_sink = rcon_sink
         self._status_provider = status_provider
         self._bot_openid = ''
         self._bot_name = ''
@@ -588,10 +591,30 @@ class Bridge:
                         self.logger.exception('提交 MCDR 命令失败')
                         self._append_mcdr_output(index, f'执行失败：{exc}')
             else:
-                if self._command_sink is None:
-                    self._append_error_output('当前插件未接入服务器命令接口')
-                else:
-                    self._safe_call(self._command_sink, command, action='执行服务器命令')
+                rcon_ok = False
+                executor = self.config.commands.server_executor
+                if executor in ('auto', 'rcon') and self._rcon_sink is not None:
+                    try:
+                        rcon_ok, rcon_text = self._rcon_sink(command)
+                    except Exception:
+                        self.logger.exception('RCON 执行命令失败：%s', command)
+                        rcon_ok = False
+                        rcon_text = ''
+                    if rcon_ok:
+                        self._append_group_output(index, rcon_text)
+                    elif executor == 'rcon':
+                        self._append_error_output(f'RCON 不可用，未执行：/{command}')
+                        rcon_ok = True
+
+                if not rcon_ok:
+                    if self._command_sink is None:
+                        self._append_error_output('当前插件未接入服务器命令接口')
+                    else:
+                        with self._command_capture_lock:
+                            capture = self._command_capture
+                            if capture is not None:
+                                capture.stdin_indices.append(index)
+                        self._safe_call(self._command_sink, command, action='执行服务器命令')
         self._schedule_command_capture_flush()
 
     def _begin_command_capture(
@@ -613,6 +636,7 @@ class Bridge:
                 groups=[[] for _ in commands],
                 server_lines=[],
                 errors=[],
+                stdin_indices=[],
                 pending_mcdr=pending_mcdr,
                 has_server_commands=has_server_commands,
                 direct=direct,
@@ -650,11 +674,21 @@ class Bridge:
             return
         with self._command_capture_lock:
             capture = self._command_capture
-            if capture is None or not capture.has_server_commands:
+            if capture is None or not capture.stdin_indices:
                 return
             capture.server_lines.extend(lines)
             if len(capture.server_lines) > _COMMAND_CAPTURE_MAX_LINES:
                 del capture.server_lines[:-_COMMAND_CAPTURE_MAX_LINES]
+        self._schedule_command_capture_flush(capture)
+
+    def _append_group_output(self, index: int, content: str) -> None:
+        lines = self._normalize_output_lines(content)
+        with self._command_capture_lock:
+            capture = self._command_capture
+            if capture is None:
+                return
+            if 0 <= index < len(capture.groups):
+                capture.groups[index].extend(lines)
         self._schedule_command_capture_flush(capture)
 
     def _append_mcdr_output(self, index: int, content: str) -> None:
@@ -700,14 +734,9 @@ class Bridge:
             server_lines = list(capture.server_lines)
             errors = list(capture.errors)
 
-        if capture.has_server_commands and server_lines:
-            server_indices = [
-                index
-                for index, command in enumerate(capture.commands)
-                if not command.startswith('!!')
-            ]
-            chunks = self._group_command_lines(server_lines, len(server_indices))
-            for index, chunk in zip(server_indices, chunks):
+        if capture.stdin_indices and server_lines:
+            chunks = self._group_command_lines(server_lines, len(capture.stdin_indices))
+            for index, chunk in zip(capture.stdin_indices, chunks):
                 groups[index].extend(chunk)
 
         parts = ['\n'.join(group) for group in groups if group]

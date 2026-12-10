@@ -47,7 +47,7 @@ def make_config(**overrides):
     return config
 
 
-def make_bridge(config=None, sender=None, clock=None, mc=None, commands=None, state=None, status_provider=None, mcdr_sink=None):
+def make_bridge(config=None, sender=None, clock=None, mc=None, commands=None, state=None, status_provider=None, mcdr_sink=None, rcon_sink=None):
     config = config or make_config()
     sender = sender or FakeSender()
     clock = clock or FakeClock()
@@ -59,6 +59,7 @@ def make_bridge(config=None, sender=None, clock=None, mc=None, commands=None, st
         mc_sink=mc.append,
         command_sink=commands.append,
         mcdr_command_sink=mcdr_sink,
+        rcon_sink=rcon_sink,
         logger=logging.getLogger('test.bridge'),
         state=state,
         clock=clock,
@@ -640,6 +641,81 @@ def test_no_player_diagnostic_from_tellraw_is_filtered():
     bridge._flush_command_capture()
     content = bridge._queue.get_nowait().content
     assert content == 'There are 0 of a max of 20 players online:'
+
+
+def test_cmd_uses_rcon_for_server_commands():
+    config = make_config(
+        commands__allow_mc_command=True,
+        commands__admins=['MEMBER'],
+        commands__server_executor='rcon',
+    )
+    rcon_calls = []
+
+    def rcon_sink(command):
+        rcon_calls.append(command)
+        return True, 'Set the time to 1000'
+
+    bridge, _, _, commands, _ = make_bridge(config, rcon_sink=rcon_sink)
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd time set day', message_id='M1'))
+    assert rcon_calls == ['time set day']
+    assert commands == []
+    bridge.on_server_output('No player was found')
+    bridge._flush_command_capture()
+    assert bridge._queue.get_nowait().content == 'Set the time to 1000'
+
+
+def test_cmd_auto_falls_back_to_stdin_when_rcon_unavailable():
+    config = make_config(
+        commands__allow_mc_command=True,
+        commands__admins=['MEMBER'],
+        commands__server_executor='auto',
+    )
+    bridge, _, _, commands, _ = make_bridge(config, rcon_sink=lambda command: (False, ''))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd list', message_id='M1'))
+    assert commands == ['list']
+    bridge.on_server_output('There are 0 of a max of 20 players online:')
+    bridge._flush_command_capture()
+    assert bridge._queue.get_nowait().content == 'There are 0 of a max of 20 players online:'
+
+
+def test_cmd_rcon_strict_failure_does_not_fallback():
+    config = make_config(
+        commands__allow_mc_command=True,
+        commands__admins=['MEMBER'],
+        commands__server_executor='rcon',
+    )
+    bridge, _, _, commands, _ = make_bridge(config, rcon_sink=lambda command: (False, ''))
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd list', message_id='M1'))
+    assert commands == []
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert 'RCON 不可用' in content
+
+
+def test_cmd_rcon_does_not_consume_mcdr_prefix():
+    config = make_config(
+        commands__allow_mc_command=True,
+        commands__admins=['MEMBER'],
+        commands__server_executor='rcon',
+    )
+    rcon_calls = []
+    mcdr_calls = []
+
+    def rcon_sink(command):
+        rcon_calls.append(command)
+        return True, 'rcon output'
+
+    def mcdr_sink(command, deliver):
+        mcdr_calls.append(command)
+        deliver('MCDR output')
+
+    bridge, _, _, _, _ = make_bridge(config, mcdr_sink=mcdr_sink, rcon_sink=rcon_sink)
+    bridge.on_qq_event('GROUP_AT_MESSAGE_CREATE', qq_event('#cmd !!pb list / list', message_id='M1'))
+    assert mcdr_calls == ['!!pb list']
+    assert rcon_calls == ['list']
+    bridge._flush_command_capture()
+    content = bridge._queue.get_nowait().content
+    assert content == 'MCDR output\n\nrcon output'
 
 
 def test_run_console_commands_direct_output_preserves_newlines():

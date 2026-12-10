@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.2.12 (2026-12-10)
+
+- 新增 `commands.server_executor`：`auto`（默认）/ `rcon` / `stdin`。
+- `#cmd` / `!!mcqq cmd` 的普通服务器命令优先通过 RCON 执行并直接获取返回；RCON 不可用时 `auto` 回退 stdin。
+- `!!` 开头命令继续走 MCDR 命令系统，兼容 `!!pb`、`!!MCDR`、`!!mcqq`。
+
 ## 0.2.11 (2026-11-29)
 
 ### 新增

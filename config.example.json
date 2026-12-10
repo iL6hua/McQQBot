@@ -36,6 +36,7 @@
     "allow_group_admins": false,
     "allow_mc_command": false,
     "allow_mcdr_command": false,
+    "server_executor": "auto",
     "reply_unknown": true,
     "help_text": ""
   },

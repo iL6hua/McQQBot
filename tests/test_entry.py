@@ -18,6 +18,8 @@ class FakeServer:
         self.scheduled = []
         self.on_executor = False
         self.server_running = True
+        self.rcon_running = False
+        self.rcon_results = {}
 
     def load_config_simple(self, file_name, default_config=None, failure_policy='regen'):
         return copy.deepcopy(self.raw)
@@ -48,6 +50,12 @@ class FakeServer:
 
     def is_server_running(self):
         return self.server_running
+
+    def is_rcon_running(self):
+        return self.rcon_running
+
+    def rcon_query(self, command):
+        return self.rcon_results.get(command)
 
 
 class FakeBridge:
@@ -311,6 +319,16 @@ def test_cmd_cmd_requires_admin(tmp_path):
     source = FakeSource(permission=2)
     plugin._cmd_cmd(source, {'command': '!!pb'})
     assert '权限不足' in source.replies[0]
+
+
+def test_rcon_sink_uses_mcdr_rcon(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.server.rcon_running = True
+    plugin.server.rcon_results['list'] = 'There are 0 of a max of 20 players online:'
+    assert plugin._rcon_sink('list') == (True, 'There are 0 of a max of 20 players online:')
+
+    plugin.server.rcon_running = False
+    assert plugin._rcon_sink('list') == (False, '')
 
 
 def test_cmd_mcdr_executes_with_source(tmp_path):

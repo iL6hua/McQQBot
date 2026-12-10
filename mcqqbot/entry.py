@@ -138,6 +138,7 @@ class McQQBotPlugin:
             mc_sink=self._mc_sink,
             command_sink=self._command_sink,
             mcdr_command_sink=self._execute_mcdr_command,
+            rcon_sink=self._rcon_sink,
             logger=self.logger,
             state=self.state,
             status_provider=self.status_text,
@@ -283,6 +284,19 @@ class McQQBotPlugin:
                 self.logger.exception('执行来自 QQ 的服务器命令失败')
 
         self._run_on_executor(run)
+
+    def _rcon_sink(self, command: str):
+        """优先通过 MCDR 的 RCON 连接执行服务器命令。"""
+        if not self.server.is_rcon_running():
+            return False, ''
+        try:
+            result = self.server.rcon_query(command)
+        except Exception:
+            self.logger.exception('RCON 查询失败：%s', command)
+            return False, ''
+        if result is None:
+            return False, ''
+        return True, str(result)
 
     def _execute_mcdr_command(self, command: str, callback) -> None:
         """执行 ``!!`` 命令，捕获 source 回复与插件日志后回调。"""
@@ -480,6 +494,18 @@ class McQQBotPlugin:
             lines.append(f'最近错误：{self.gateway.last_error}')
         if self.gateway.fatal:
             lines.append(f'网关已停止：{self.gateway.fatal_reason}')
+        rcon_running = bool(self.server.is_rcon_running())
+        rcon_state = '已连接' if rcon_running else '未连接'
+        executor = self.config.commands.server_executor
+        if executor == 'stdin':
+            command_channel = 'stdin'
+        elif rcon_running:
+            command_channel = 'RCON'
+        elif executor == 'rcon':
+            command_channel = 'RCON 不可用'
+        else:
+            command_channel = 'stdin（RCON 未连接，已回退）'
+        lines.append(f'RCON：{rcon_state} | 服务器命令：{command_channel}')
         if snapshot['member_count']:
             lines.append(f'已记录 QQ 成员：{snapshot["member_count"]} 人（{COMMAND_PREFIX} members 查看）')
 

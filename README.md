@@ -17,7 +17,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 - **游戏 → QQ**：玩家聊天按模板转发到配置的 QQ 群；可过滤前缀/正则、自动替换链接、多条合并。
 - **QQ → 游戏**：开启「接收全量消息」后普通群聊会自动转发；只 @机器人 时用 `#send <消息>` 发送。两种模式都支持 `@机器人#help` / `@机器人 #help` 这类“@ 后跟命令”的写法。
-- **群内命令**：`#help`、`#status`；管理员可选开启 `#cmd <命令>` 在服务端控制台执行命令，支持批量并回传结果。
+- **群内命令**：`#help`、`#status`；管理员可选开启 `#cmd <命令>` 在服务端执行命令，普通服务器命令可走 RCON，`!!` 命令走 MCDR，结果回传 QQ。
 - **MCDR 命令**：`!!mcqq status`、`!!mcqq send <消息>`、`!!mcqq mcdr <MCDR命令>`、`!!mcqq reload`、`!!mcqq reconnect`。
 - **加入地域**：玩家加入时解析连接 IP 的地域，QQ 通知显示“来自：中国广东东莞”；本机/局域网显示“本机/局域网”，可配置关闭。
 - **服务器事件**：可选转发玩家成就/挑战/目标、命名生物死亡（带中文生物名）、玩家死亡（含 PvP，翻译成中文）到 QQ。
@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 直接下载 [dist/McQQBot-v0.2.11.mcdr](dist/McQQBot-v0.2.11.mcdr)（或从 Releases 获取）；
+1. 直接下载 [dist/McQQBot-v0.2.12.mcdr](dist/McQQBot-v0.2.12.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
@@ -116,7 +116,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 pip install "requests>=2.25" "websocket-client>=1.3"
 
 # 或让 MCDR 的 PIM 读取 .mcdr 内的 requirements.txt
-mcdreforged pim pipi plugins/McQQBot-v0.2.11.mcdr
+mcdreforged pim pipi plugins/McQQBot-v0.2.12.mcdr
 ```
 
 4. 重启 MCDR 或执行 `!!MCDR reload plugin mcqqbot`。
@@ -247,6 +247,7 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 | `allow_group_admins` | bool | `false` | 是否允许平台返回的群主/管理员（`member_role`）执行管理命令 |
 | `allow_mc_command` | bool | `false` | 是否允许 QQ `#cmd` 在服务端控制台执行命令（**危险，默认关闭**）；支持 `命令1 / 命令2` 批量，单次最多 20 条，结果回传 QQ。游戏内 `!!mcqq cmd` 不受此开关影响，但仍需 admin 3 |
 | `allow_mcdr_command` | bool | `false` | 是否允许 `#mcdr` 执行 MCDR 命令（**危险，默认关闭**，以 MCDR owner 权限运行） |
+| `server_executor` | string | `auto` | 服务器命令执行方式：`auto`=RCON 可用时用 RCON，否则 stdin；`rcon`=强制 RCON；`stdin`=只走服务端 stdin |
 | `reply_unknown` | bool | `true` | 未知命令是否回复提示 |
 | `help_text` | string | `""` | 追加到 `#help` 末尾的自定义说明 |
 
@@ -360,7 +361,31 @@ QQ 群发送 `#send 我来`，游戏内显示（带颜色与悬浮信息）：
 #cmd time set day / weather clear / !!pb
 ```
 
-`#cmd` 在服务端控制台执行，按前缀分流：`!!` 开头的交给 MCDR 命令系统（如 `!!pb`），其余作为服务器控制台命令（如 `time set day`）。每条命令可以带前导 `/`；返回结果保留服务器原始换行；一次超过 20 条会整批拒绝。
+`#cmd` 在服务端控制台执行，按前缀分流：`!!` 开头的交给 MCDR 命令系统（如 `!!pb`），其余作为服务器命令（如 `time set day`）。服务器命令在 `server_executor=auto` 时优先走 RCON，RCON 不可用则回退 stdin。每条命令可以带前导 `/`；返回结果保留服务器原始换行；一次超过 20 条会整批拒绝。
+
+### RCON（可选，推荐）
+
+开启后，`#cmd` / `!!mcqq cmd` 里的普通服务器命令会通过 MCDR 的 RCON 连接执行，返回结果更可靠；`!!` 命令仍走 MCDR。
+
+`server.properties`：
+
+```properties
+enable-rcon=true
+rcon.port=25575
+rcon.password=换成一个强密码
+```
+
+MCDR `config.yml`：
+
+```yaml
+rcon:
+  enable: true
+  address: 127.0.0.1
+  port: 25575
+  password: 换成一个强密码
+```
+
+两边密码必须一致。RCON 只需绑定本机，不要暴露到公网。`server_executor=rcon` 时 RCON 不可用会直接报错；`auto` 会回退 stdin。
 
 >`!!` 命令以 **MCDR owner 权限**执行；`#cmd` 只给可信管理员，避免通过它执行 `!!MCDR stop` 等 owner 命令。
 
@@ -459,7 +484,7 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 `status` 示例：
 
 ```text
-McQQBot v0.2.11 | QQ 网关：已连接
+McQQBot v0.2.12 | QQ 网关：已连接
 互通群：1 个 | 队列：0 | 已发送 42 / 失败 1 / 丢弃 0
 被动窗口：CDEFGH 剩 3 条
 主动消息（CDEFGH）：12/100
@@ -604,7 +629,7 @@ ruff check mcqqbot tests
 
 ```bash
 python -m mcdreforged pack -i . -o dist
-# 输出 dist/McQQBot-v0.2.11.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
+# 输出 dist/McQQBot-v0.2.12.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
 ```
 
 ### 协议实现要点（给二次开发者）
