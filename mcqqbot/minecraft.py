@@ -17,6 +17,7 @@ from .text import normalize, shorten_openid
 __all__ = [
     'PlayerChat',
     'parse_player_chat',
+    'strip_system_chat_prefix',
     'extract_player_ip',
     'text_component',
     'status_component',
@@ -27,7 +28,15 @@ __all__ = [
 
 # 原版 / Spigot / Paper 的玩家聊天行都是 ``<name> message``；
 # 名字里不可能出现尖括号与空白，长度也有限。
-_PLAYER_CHAT_RE = re.compile(r'^<(?P<player>[^<>\s]{1,32})>\s?(?P<message>.*)$')
+#
+# Minecraft 26.3+ 的系统消息日志会带 ``System chat: `` 前缀；部分聊天格式
+# 模组（例如 Styled Chat）会用系统消息输出玩家聊天，于是玩家聊天也会带上前缀。
+# 未签名的原版聊天在 1.19+ 可能还会带 ``[Not Secure] ``。
+SYSTEM_CHAT_PREFIX = 'System chat: '
+_NOT_SECURE_PREFIX = '[Not Secure] '
+_PLAYER_CHAT_RE = re.compile(
+    r'^(?:System chat: )?(?:\[Not Secure\] )?<(?P<player>[^<>\s]{1,32})>\s?(?P<message>.*)$'
+)
 
 
 @dataclass(frozen=True)
@@ -36,8 +45,20 @@ class PlayerChat:
     message: str
 
 
+def strip_system_chat_prefix(line: str) -> str:
+    """去掉 Minecraft 26.3+ 系统消息日志的 ``System chat: `` 前缀。"""
+    text = line or ''
+    if text.startswith(SYSTEM_CHAT_PREFIX):
+        return text[len(SYSTEM_CHAT_PREFIX):]
+    return text
+
+
 def parse_player_chat(line: str) -> Optional[PlayerChat]:
-    """从服务器日志行中解析玩家聊天，非聊天行返回 ``None``。"""
+    """从服务器日志行中解析玩家聊天，非聊天行返回 ``None``。
+
+    同时兼容原版 ``<name> message``、未签名聊天的 ``[Not Secure]`` 前缀，
+    以及 Minecraft 26.3+ / 聊天格式模组输出的 ``System chat: `` 形式。
+    """
     if not line:
         return None
     match = _PLAYER_CHAT_RE.match(line)

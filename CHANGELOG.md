@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.2.13 (2026-12-20)
+
+### 修复
+
+- 兼容 Minecraft 26.3+（含 26.4.1）系统消息日志的 `System chat: ` 前缀：
+  - 为 `vanilla_handler` 注册兼容处理器，让 MCDR 重新识别带前缀的玩家聊天，
+    游戏内 `!!` 命令等 MCDR 事件与命令也能正常触发。
+  - 使用 Styled Chat 等聊天格式模组时，玩家聊天会以系统消息写入日志，MCDR
+    不再触发 `on_user_info`；插件现在从 `on_info` 兜底识别并转发到 QQ。
+  - 带前缀的成就/挑战/目标、玩家死亡、命名生物死亡通知恢复正常解析。
+  - 兼容未签名聊天的 `[Not Secure] ` 前缀。
+  - 转发到 QQ 的服务器输出不再携带 `System chat: ` 前缀。
+
 ## 0.2.12 (2026-12-10)
 
 - 新增 `commands.server_executor`：`auto`（默认）/ `rcon` / `stdin`。

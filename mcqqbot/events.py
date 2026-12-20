@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Mapping, Optional
 
 from .entity_names import ENTITY_NAMES
+from .minecraft import strip_system_chat_prefix
 
 __all__ = [
     'Advancement',
@@ -154,7 +155,7 @@ def _normalize_entity_key(raw_type: str) -> str:
 
 
 def parse_advancement(content: str) -> Optional[Advancement]:
-    match = _ADVANCEMENT_RE.match((content or '').strip())
+    match = _ADVANCEMENT_RE.match(strip_system_chat_prefix((content or '').strip()))
     if match is None:
         return None
     return Advancement(
@@ -168,7 +169,7 @@ def parse_named_entity_death(
     content: str,
     entity_names: Optional[Mapping[str, str]] = None,
 ) -> Optional[NamedEntityDeath]:
-    match = _NAMED_ENTITY_RE.match((content or '').strip())
+    match = _NAMED_ENTITY_RE.match(strip_system_chat_prefix((content or '').strip()))
     if match is None:
         return None
     message = match.group('message').strip()
@@ -184,7 +185,7 @@ def parse_named_entity_death(
 
 
 def parse_player_death(content: str) -> Optional[PlayerDeath]:
-    match = _PLAYER_DEATH_RE.match((content or '').strip())
+    match = _PLAYER_DEATH_RE.match(strip_system_chat_prefix((content or '').strip()))
     if match is None:
         return None
     victim = match.group('victim')

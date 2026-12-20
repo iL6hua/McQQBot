@@ -20,6 +20,7 @@ class FakeServer:
         self.server_running = True
         self.rcon_running = False
         self.rcon_results = {}
+        self.server_handlers = []
 
     def load_config_simple(self, file_name, default_config=None, failure_policy='regen'):
         return copy.deepcopy(self.raw)
@@ -32,6 +33,9 @@ class FakeServer:
 
     def register_help_message(self, prefix, message, permission=0):
         self.help_messages.append(prefix)
+
+    def register_server_handler(self, handler):
+        self.server_handlers.append(handler)
 
     def get_data_folder(self):
         return str(self.data_folder)
@@ -68,6 +72,7 @@ class FakeBridge:
         self.entity_deaths = []
         self.player_deaths = []
         self.console_commands = []
+        self.server_outputs = []
 
     def on_mc_chat(self, player, message):
         self.chats.append((player, message))
@@ -77,6 +82,9 @@ class FakeBridge:
 
     def notify_player_joined(self, player, region=''):
         self.joins.append((player, region))
+
+    def on_server_output(self, content):
+        self.server_outputs.append(content)
 
     def notify_advancement(self, player, kind, title):
         self.advancements.append((player, kind, title))
@@ -181,6 +189,20 @@ def test_register_commands(tmp_path):
     assert plugin.server.help_messages == [COMMAND_PREFIX]
 
 
+def test_install_system_chat_handler_for_vanilla(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin._install_server_handler()
+    assert len(plugin.server.server_handlers) == 1
+    assert plugin.server.server_handlers[0].get_name() == 'system_chat_vanilla_handler'
+
+
+def test_skip_system_chat_handler_for_other_handlers(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.server.get_mcdr_config = lambda: {'command_prefix': '!!', 'handler': 'bukkit_handler'}
+    plugin._install_server_handler()
+    assert plugin.server.server_handlers == []
+
+
 def test_status_before_start(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
     assert '未启动' in plugin.status_text()
@@ -243,6 +265,29 @@ def test_user_info_ignores_mcdr_commands(tmp_path):
     plugin.bridge = FakeBridge()
     plugin.on_user_info(FakeInfo('!!mcqq status'))
     assert plugin.bridge.chats == []
+
+
+def test_system_chat_player_message_is_forwarded_as_chat(tmp_path):
+    # Styled Chat + MC 26.3+ 的输出：MCDR 不会触发 on_user_info，应仍转发到 QQ。
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.on_info(FakeInfo('System chat: <Steve> hello', player=None, is_player=False))
+    assert plugin.bridge.chats == [('Steve', 'hello')]
+    assert plugin.bridge.server_outputs == []
+
+
+def test_system_chat_player_command_is_not_forwarded(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.on_info(FakeInfo('System chat: <Steve> !!mcqq status', player=None, is_player=False))
+    assert plugin.bridge.chats == []
+
+
+def test_system_chat_player_message_with_not_secure_prefix(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.on_info(FakeInfo('System chat: [Not Secure] <Alex> hi', player=None, is_player=False))
+    assert plugin.bridge.chats == [('Alex', 'hi')]
 
 
 def test_user_info_ignores_console(tmp_path):
@@ -405,6 +450,15 @@ def test_advancement_is_forwarded_when_enabled(tmp_path):
     assert plugin.bridge.advancements == [('Alex', '达成进度', 'Stone Age')]
 
 
+def test_system_chat_advancement_is_forwarded_without_prefix(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.config.notify.advancements = True
+    plugin.on_info(FakeInfo('System chat: Alex has made the advancement [Stone Age]', player=None, is_player=False))
+    assert plugin.bridge.advancements == [('Alex', '达成进度', 'Stone Age')]
+    assert plugin.bridge.server_outputs == ['Alex has made the advancement [Stone Age]']
+
+
 def test_advancement_is_ignored_when_disabled(tmp_path):
     plugin = make_plugin(tmp_path, valid_raw())
     plugin.bridge = FakeBridge()
@@ -438,6 +492,29 @@ def test_player_death_is_forwarded_when_enabled(tmp_path):
     plugin.config.notify.player_deaths = True
     plugin.on_info(FakeInfo('Steve was speared by Alex'))
     assert plugin.bridge.player_deaths == ['Steve 被 Alex 用矛刺死']
+
+
+def test_system_chat_player_death_is_forwarded(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.config.notify.player_deaths = True
+    plugin.on_info(FakeInfo('System chat: Steve was speared by Alex', player=None, is_player=False))
+    assert plugin.bridge.player_deaths == ['Steve 被 Alex 用矛刺死']
+
+
+def test_system_chat_named_entity_death_is_forwarded(tmp_path):
+    plugin = make_plugin(tmp_path, valid_raw())
+    plugin.bridge = FakeBridge()
+    plugin.config.notify.named_entity_deaths = True
+    line = (
+        "System chat: Named entity class_1452['Bessie'/5027, l='ServerLevel[world]'] "
+        'died: Bessie was slain by Steve'
+    )
+    plugin.on_info(FakeInfo(line, player=None, is_player=False))
+    assert plugin.bridge.entity_deaths == [('Bessie', '猪', '被 Steve 杀死')]
+    assert plugin.bridge.server_outputs == [
+        "Named entity class_1452['Bessie'/5027, l='ServerLevel[world]'] died: Bessie was slain by Steve"
+    ]
 
 
 def test_execute_mcdr_command_collects_output(tmp_path):

@@ -29,7 +29,8 @@ from .bridge import Bridge
 from .config import AppConfig, ConfigError, apply_env_overrides
 from .events import parse_advancement, parse_named_entity_death, parse_player_death, translate_death_message
 from .geo import GeoResolver
-from .minecraft import extract_player_ip
+from .mcdr_compat import SystemChatVanillaHandler
+from .minecraft import extract_player_ip, parse_player_chat, strip_system_chat_prefix
 from .qq import GatewayClient, QQApi, QQApiError
 from .state import StateStore
 from .text import shorten_openid
@@ -104,6 +105,10 @@ class McQQBotPlugin:
         except Exception:
             self.logger.exception('注册 !!mcqq 命令失败')
         try:
+            self._install_server_handler()
+        except Exception:
+            self.logger.exception('安装 Minecraft 26.3+ 聊天日志兼容处理器失败')
+        try:
             self._mcdr_command_prefix = str(self.server.get_mcdr_config().get('command_prefix') or '!!')
         except Exception:
             self._mcdr_command_prefix = '!!'
@@ -111,6 +116,16 @@ class McQQBotPlugin:
             self._start_bot()
         else:
             self.logger.error('McQQBot 未启动，请修正配置后执行 !!mcqq reload')
+
+    def _install_server_handler(self) -> None:
+        """让 MCDR 重新识别带 ``System chat: `` 前缀的玩家聊天。"""
+        try:
+            handler_name = str(self.server.get_mcdr_config().get('handler') or 'vanilla_handler')
+        except Exception:
+            handler_name = 'vanilla_handler'
+        if handler_name != 'vanilla_handler':
+            return
+        self.server.register_server_handler(SystemChatVanillaHandler())
 
     def unload(self) -> None:
         self._stop_bot()
@@ -397,16 +412,18 @@ class McQQBotPlugin:
             self.bridge.set_bot_identity(openid, name)
         self.logger.info('QQ 网关连接就绪：%s', name or openid or '未知')
 
-    def on_user_info(self, info: Info) -> None:
+    def _forward_player_chat(self, player: str, text: str) -> None:
         bridge = self.bridge
-        if bridge is None or not info.is_player or not info.player:
-            return
-        text = info.content or ''
-        if not text:
+        if bridge is None or not player or not text:
             return
         if self._mcdr_command_prefix and text.startswith(self._mcdr_command_prefix):
             return
-        bridge.on_mc_chat(info.player, text)
+        bridge.on_mc_chat(player, text)
+
+    def on_user_info(self, info: Info) -> None:
+        if not info.is_player or not info.player:
+            return
+        self._forward_player_chat(info.player, info.content or '')
 
     def on_info(self, info: Info) -> None:
         bridge = self.bridge
@@ -416,6 +433,15 @@ class McQQBotPlugin:
         if not content:
             return
         if not info.is_player:
+            chat = parse_player_chat(content)
+            if chat is not None:
+                # MC 26.3+ 的 Styled Chat 等模组用系统消息输出玩家聊天时，MCDR
+                # 不会触发 on_user_info；这里作为玩家聊天兜底转发。
+                self._forward_player_chat(chat.player, chat.message)
+                return
+            content = strip_system_chat_prefix(content)
+            if not content:
+                return
             bridge.on_server_output(content)
         if self.config.notify.advancements:
             advancement = parse_advancement(content)

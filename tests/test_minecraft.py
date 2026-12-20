@@ -21,6 +21,20 @@ def test_parse_player_chat():
     assert parse_player_chat('') is None
 
 
+def test_parse_player_chat_minecraft_26_3_system_chat():
+    # MC 26.3+ 的系统消息日志前缀；Styled Chat 会用它输出玩家聊天。
+    assert parse_player_chat('System chat: <Steve> hello') == PlayerChat('Steve', 'hello')
+    assert parse_player_chat('System chat: <Steve>hello') == PlayerChat('Steve', 'hello')
+    assert parse_player_chat('System chat: [Not Secure] <Alex> hi') == PlayerChat('Alex', 'hi')
+    assert parse_player_chat('[Not Secure] <Alex> hi') == PlayerChat('Alex', 'hi')
+    # 只剥离开头的日志前缀，不吞聊天正文里相似的内容。
+    assert parse_player_chat('System chat: <Steve> System chat: <Alex> hi') == PlayerChat(
+        'Steve', 'System chat: <Alex> hi'
+    )
+    assert parse_player_chat('System chat: Steve joined the game') is None
+    assert parse_player_chat('System chat: <Steve>   ') is None
+
+
 def test_extract_player_ip():
     assert extract_player_ip('Steve[/127.0.0.1:9864] logged in with entity id 1 at (0, 0, 0)') == '127.0.0.1'
     assert extract_player_ip('Steve[local] logged in with entity id 1') == ''

@@ -28,6 +28,28 @@ def test_parse_advancement_rejects_other_lines():
     assert parse_advancement('') is None
 
 
+def test_parse_events_with_minecraft_26_3_system_chat_prefix():
+    advancement = parse_advancement('System chat: Alex has made the advancement [Stone Age]')
+    assert advancement is not None
+    assert (advancement.player, advancement.kind, advancement.title) == ('Alex', '达成进度', 'Stone Age')
+
+    named_death = parse_named_entity_death(
+        "System chat: Named entity class_1452['Bessie'/5027, l='ServerLevel[world]'] "
+        'died: Bessie was slain by Steve'
+    )
+    assert named_death is not None
+    assert (named_death.name, named_death.entity, named_death.message) == (
+        'Bessie',
+        '猪',
+        'Bessie was slain by Steve',
+    )
+
+    player_death = parse_player_death('System chat: Steve was speared by Alex')
+    assert player_death is not None
+    assert player_death.victim == 'Steve'
+    assert player_death.message == 'Steve was speared by Alex'
+
+
 def test_parse_named_entity_death():
     line = (
         "Named entity class_1452['Bessie'/5027, l='ServerLevel[world]', "

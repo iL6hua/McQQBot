@@ -1,7 +1,7 @@
 # McQQBot
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-green.svg)](https://www.minecraft.net/)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11%20%7C%2026.4.1-green.svg)](https://www.minecraft.net/)
 [![MCDReforged](https://img.shields.io/badge/MCDReforged-2.14%2B-orange.svg)](https://mcdreforged.com/)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 
@@ -27,7 +27,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
   - 每群限速、失败重试、消息去重、队列限长；
   - WebSocket 心跳 + 断线重连 + 会话恢复（Resume）；
   - access_token 自动刷新（提前 60 秒）。
-- **工程性**：纯 `requests` + `websocket-client` 实现，不锁定官方 SDK 版本；核心逻辑与 MCDR 解耦，190+ 个单元测试覆盖协议报文、限流、配额、去重与命令。
+- **工程性**：纯 `requests` + `websocket-client` 实现，不锁定官方 SDK 版本；核心逻辑与 MCDR 解耦，225 个单元测试覆盖协议报文、限流、配额、去重与命令。
 
 ---
 
@@ -92,13 +92,13 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 | --- | --- | --- |
 | MCDReforged | 2.14.0 ~ 2.16.x | **2.16.3 实测**；2.14/2.15 理论兼容；3.x 未验证 |
 | Python | 3.9+（MCDR 2.16 要求；2.14/2.15 支持 3.8+） | **3.12.4 实测**；3.11 理论兼容；README 徽章按 3.11+ |
-| Minecraft Java | MCDR 能管理的 Java 版 | **1.21.11 + Fabric 0.20.1 实测**；1.8+ 基础文本可用，1.12+ 推荐（成就与旧版悬浮字段差异） |
+| Minecraft Java | MCDR 能管理的 Java 版 | **1.21.11 / 26.4.1 + Fabric 0.20.1 实测**；1.8+ 基础文本可用，1.12+ 推荐（成就与旧版悬浮字段差异） |
 | 服务端类型 | Vanilla / Fabric / Paper / Spigot | **Fabric 实测**；其他 vanilla 系理论兼容；Forge/自定义日志格式可能影响解析 |
 | 操作系统 | Windows / Linux / macOS | **Windows 实测**；插件本身跨平台，Linux 只需用 `.venv/bin/python` 启动 |
 
 功能层面的版本差异：
 
-- **聊天、QQ 命令、上下线**：不绑定 MC 版本，取决于 MCDR 能否识别该服务端的聊天/登录日志。
+- **聊天、QQ 命令、上下线**：不绑定 MC 版本，取决于 MCDR 能否识别该服务端的聊天/登录日志。已适配 Minecraft 26.3+ 的 `System chat: ` 日志前缀（包括 Styled Chat 等把玩家聊天输出为系统消息的模组）。
 - **加入地域**：依赖原版登录行 `Name[/ip:port] logged in with entity id ...`；Fabric/Vanilla/Paper 一般一致，Forge 可能不同。
 - **成就/挑战/目标**：依赖英文原版消息（1.12+）；服务端语言或模组改写过文案时可能不匹配。
 - **玩家死亡/命名生物死亡**：依赖英文原版死亡消息；新版本新增的死亡动词可能需要补翻译。
@@ -107,7 +107,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 
 ### 方式 A：使用打包好的 `.mcdr`
 
-1. 直接下载 [dist/McQQBot-v0.2.12.mcdr](dist/McQQBot-v0.2.12.mcdr)（或从 Releases 获取）；
+1. 直接下载 [dist/McQQBot-v0.2.13.mcdr](dist/McQQBot-v0.2.13.mcdr)（或从 Releases 获取）；
 2. 放入 MCDR 的 `plugins/` 目录；
 3. 安装 Python 依赖（MCDR 不会自动 pip 安装，只会检查）：
 
@@ -116,7 +116,7 @@ MCDReforged 插件：让 **Minecraft 服务器聊天** 与 **QQ 群** 双向互�
 pip install "requests>=2.25" "websocket-client>=1.3"
 
 # 或让 MCDR 的 PIM 读取 .mcdr 内的 requirements.txt
-mcdreforged pim pipi plugins/McQQBot-v0.2.12.mcdr
+mcdreforged pim pipi plugins/McQQBot-v0.2.13.mcdr
 ```
 
 4. 重启 MCDR 或执行 `!!MCDR reload plugin mcqqbot`。
@@ -484,7 +484,7 @@ QQ 用户的 `member_openid` 同样只能从事件里拿，平台没有“QQ 号
 `status` 示例：
 
 ```text
-McQQBot v0.2.12 | QQ 网关：已连接
+McQQBot v0.2.13 | QQ 网关：已连接
 互通群：1 个 | 队列：0 | 已发送 42 / 失败 1 / 丢弃 0
 被动窗口：CDEFGH 剩 3 条
 主动消息（CDEFGH）：12/100
@@ -527,6 +527,7 @@ McQQBot v0.2.12 | QQ 网关：已连接
 5. 日志出现 `40054010` → 内容含 URL；保持 `allow_urls=false` 或改写消息；
 6. 日志出现 `40034006/1100101` → 内容被平台审核拦截；
 7. `bridge.mc_to_qq=false` 或 `ignore_prefixes`/`block_patterns` 命中。
+8. 升级 Minecraft 26.3+ 后没有游戏聊天 → 使用 McQQBot 0.2.13 及以上版本，已兼容 `System chat: ` 日志前缀。
 
 **Q3：`40034128` 是什么？**
 被动回复时间或次数超限。官方限制是同一 `msg_id` 60 分钟、最多 5 条（群主/管理员 50 条）。插件会关闭该窗口并尝试主动消息（如果允许）。
@@ -610,7 +611,7 @@ McQQBot/
 │       ├── gateway.py          # WebSocket 网关（心跳/重连/Resume）
 │       ├── errors.py           # 错误码与诊断提示
 │       └── models.py           # 群消息事件模型
-├── tests/                      # pytest，190+ 个用例
+├── tests/                      # pytest，225 个用例
 └── docs/design.md              # 设计说明
 ```
 
@@ -629,7 +630,7 @@ ruff check mcqqbot tests
 
 ```bash
 python -m mcdreforged pack -i . -o dist
-# 输出 dist/McQQBot-v0.2.12.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
+# 输出 dist/McQQBot-v0.2.13.mcdr（含 plugin.json、mcqqbot/、requirements.txt、LICENSE、NOTICE、README.md）
 ```
 
 ### 协议实现要点（给二次开发者）
